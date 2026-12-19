@@ -982,6 +982,7 @@ mod tests {
                 opacity: 70,
                 display: r"\\?\DISPLAY#ACM0001#5&1&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
                     .into(),
+                reserve_space: true,
                 format: ValueFormat {
                     brief: true,
                     megabytes: true,

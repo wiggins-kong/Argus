@@ -116,6 +116,7 @@ impl Fixture {
                     ..Default::default()
                 },
                 display: String::new(),
+                reserve_space: false,
                 font: String::new(),
                 groups: Arc::new(groups),
                 format: Default::default(),
@@ -128,7 +129,7 @@ impl Fixture {
             test_hover: Mutex::new(None),
             adjust: Mutex::new(Vec::new()),
         });
-        let mut worker = Worker::new(shared, host, true);
+        let mut worker = Worker::new(shared, host, true, "dev.argus.taskmanager.test.classic");
         worker.host = Some(Host {
             window: host,
             stand_in: false,

@@ -152,6 +152,9 @@ pub struct TaskbarMonitorPatch {
     pub value_color: Option<Box<str>>,
     pub opacity: Option<u8>,
     pub display: Option<String>,
+    /// Try to free a small tray segment when crowded task buttons cut
+    /// readings on the primary Windows 11 taskbar.
+    pub reserve_space: Option<bool>,
     pub format: Option<ValueFormat>,
     /// Every reading's own name, in place of those saved.
     pub names: Option<BTreeMap<String, String>>,
@@ -241,6 +244,9 @@ impl TaskbarMonitorPatch {
         if newer.display.is_some() {
             self.display = newer.display;
         }
+        if newer.reserve_space.is_some() {
+            self.reserve_space = newer.reserve_space;
+        }
         if newer.format.is_some() {
             self.format = newer.format;
         }
@@ -314,6 +320,9 @@ impl TaskbarMonitorPatch {
         }
         if let Some(display) = self.display {
             monitor.display = display;
+        }
+        if let Some(reserve_space) = self.reserve_space {
+            monitor.reserve_space = reserve_space;
         }
         if let Some(format) = self.format {
             monitor.format = format;
@@ -403,5 +412,33 @@ impl ThresholdsPatch {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reserve_space_tests {
+    use super::TaskbarMonitorPatch;
+    use argus_core::monitors::TaskbarMonitor;
+
+    #[test]
+    fn reserve_space_patch_merges_and_applies() {
+        let mut patch = TaskbarMonitorPatch::default();
+        patch.merge(TaskbarMonitorPatch {
+            reserve_space: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(patch.reserve_space, Some(true));
+        let mut monitor = TaskbarMonitor::default();
+        patch.apply(&mut monitor);
+        assert!(monitor.reserve_space);
+
+        let mut off = TaskbarMonitorPatch {
+            reserve_space: Some(false),
+            ..Default::default()
+        };
+        off.merge(TaskbarMonitorPatch::default());
+        assert_eq!(off.reserve_space, Some(false));
+        off.apply(&mut monitor);
+        assert!(!monitor.reserve_space);
     }
 }

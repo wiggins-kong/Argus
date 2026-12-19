@@ -848,7 +848,7 @@ pub(super) fn curve_paint(group: &Group) -> Paint {
 /// room its value took within the last minute, widening at once for a wider
 /// value and narrowing a minute after it, rather than the room of the
 /// widest value it may ever take.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Reserve {
     font: i32,
     widths: HashMap<String, VecDeque<(Instant, i32)>>,

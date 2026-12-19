@@ -430,6 +430,7 @@ pub fn apply_taskbar_monitor(app: &Host, monitor: &TaskbarMonitor) {
         if let Some(stopping) = stopping {
             stopping.close(Duration::from_millis(200));
         }
+        taskbar::cleanup_reserve(&app.config().identifier);
         return;
     }
     let look = TaskbarLook::from(monitor);
@@ -439,6 +440,7 @@ pub fn apply_taskbar_monitor(app: &Host, monitor: &TaskbarMonitor) {
             monitor.offsets,
             look,
             monitor.display.clone(),
+            monitor.reserve_space,
             monitor.font.clone(),
         );
         return;
@@ -453,8 +455,10 @@ pub fn apply_taskbar_monitor(app: &Host, monitor: &TaskbarMonitor) {
         monitor.offsets,
         look,
         monitor.display.clone(),
+        monitor.reserve_space,
         monitor.font.clone(),
         test,
+        app.config().identifier.clone(),
     ) {
         Ok(started) => *running = Some(started),
         Err(error) => argus_core::diagnostics::warn(

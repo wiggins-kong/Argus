@@ -810,6 +810,9 @@ pub struct TaskbarMonitor {
     /// primary display, whichever that is. While that display is away or
     /// shows no taskbar, it sits on the primary display's.
     pub display: String,
+    /// Try to free a small tray segment for readings cut by crowded task
+    /// buttons on the primary Windows 11 taskbar; off by default.
+    pub reserve_space: bool,
     /// How its values are written; one that does not read (a hand edit) is
     /// the default, keeping the other settings.
     #[serde(deserialize_with = "lenient_monitor")]
@@ -907,6 +910,7 @@ impl Default for TaskbarMonitor {
             value_color: DEFAULT_VALUE_COLOR.to_owned(),
             opacity: 100,
             display: String::new(),
+            reserve_space: false,
             format: ValueFormat::default(),
             names: BTreeMap::new(),
             swapped: BTreeSet::new(),
@@ -1125,6 +1129,20 @@ mod tests {
                 "uptime": { "high": 4000.0 },
                 "fromANewerVersion": { "high": 1.0 },
             })
+        );
+    }
+
+    #[test]
+    fn reserve_space_defaults_off_and_reads_when_saved() {
+        let old: super::TaskbarMonitor =
+            serde_json::from_value(serde_json::json!({ "style": "curves" })).unwrap();
+        assert!(!old.reserve_space);
+        let saved: super::TaskbarMonitor =
+            serde_json::from_value(serde_json::json!({ "reserveSpace": true })).unwrap();
+        assert!(saved.reserve_space);
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap()["reserveSpace"],
+            serde_json::json!(true)
         );
     }
 }

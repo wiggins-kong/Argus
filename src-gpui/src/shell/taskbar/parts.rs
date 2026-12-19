@@ -26,7 +26,7 @@
 //! is read of a task button: its name and id tell its window and program.
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{
@@ -37,10 +37,11 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationCondition, IUIAutomationElement, IUIAutomationTreeWalker, TreeScope,
     TreeScope_Children, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_ImageControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::Interface;
+use windows::core::{GUID, Interface};
 
 /// How often a taskbar is read again while the monitor sits on it: its
 /// buttons come, go and change their labels' widths without telling.
@@ -82,17 +83,104 @@ struct Ask {
     content: isize,
     wake: isize,
     message: u32,
+    /// The latest full-enumeration request ticket.
+    requested: u64,
     /// Search for the elements now rather than read those found.
     fresh: bool,
     quit: bool,
+}
+
+/// One reading kept by the reader thread, its content window, tray controls,
+/// timestamp and the refresh ticket captured by its query.
+#[derive(Clone)]
+struct Stored {
+    content: isize,
+    parts: Parts,
+    tray: TrayRead,
+    at: Instant,
+    ticket: u64,
 }
 
 #[derive(Default)]
 struct Inner {
     ask: Mutex<Ask>,
     asked: Condvar,
-    /// The last reading, and of which content window.
-    read: Mutex<Option<(isize, Parts)>>,
+    read: Mutex<Option<Stored>>,
+}
+
+/// What one visible notification-area control is, from the current UIA tree
+/// batch. Only a leaf notification icon may ever stand for one of our own
+/// transparent placeholders; everything else stays protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayKind {
+    NotificationIcon,
+    Container,
+    Clock,
+    Overflow,
+    Other,
+}
+
+/// One visible notification-area control read in the current batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrayItem {
+    pub rect: [i32; 4],
+    pub kind: TrayKind,
+    /// A dedicated GUID marker exposed by the control, if any; matching
+    /// cross-checks it rather than trusting a rectangle alone when present.
+    pub marker: Option<windows::core::GUID>,
+}
+
+/// Which UIA layout the notification-area controls came from: the
+/// notification-area `InputSite` children, or the notification-area children
+/// split out of the group of task buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayTree {
+    Separate,
+    Merged,
+}
+
+/// The raw leaf evidence of a candidate notification icon: only a UIA
+/// `Button` shaped like one may ever stand for an owned placeholder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayLeaf {
+    /// A button with no raw children (the existing provable leaf path).
+    Empty,
+    /// A button with exactly one childless Image wholly inside it.
+    SingleImage,
+    /// Not a button, another child shape, or a failed read.
+    Other,
+}
+
+/// The visible notification-area controls of one sample. `tree` is none when
+/// per-item control data was unavailable; callers then fall back to the
+/// whole normal tray span. A known `Separate` tree whose details were not
+/// completely read keeps `tree: Some(Separate)` with no items so reservation
+/// treats it as untrusted and keeps the ordinary layout, never as a bypass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrayRead {
+    pub tree: Option<TrayTree>,
+    pub items: Vec<TrayItem>,
+}
+
+impl TrayRead {
+    /// A known Separate tree whose per-item details could not be trusted:
+    /// no excludable controls and never `tree: None`.
+    fn separate_unavailable() -> Self {
+        Self {
+            tree: Some(TrayTree::Separate),
+            items: Vec::new(),
+        }
+    }
+}
+
+/// One reading of a taskbar's parts, with the moment it was taken and the
+/// refresh request ticket its query covered.
+#[derive(Clone, Debug)]
+pub(super) struct Sample {
+    pub parts: Parts,
+    pub tray: TrayRead,
+    pub at: Instant,
+    pub ticket: u64,
 }
 
 /// Reads the parts of the taskbar the monitor sits on, on a thread of its
@@ -108,13 +196,14 @@ pub(super) struct Reader {
 impl Reader {
     /// Asks for the parts of the taskbar whose content window is `content`
     /// (none: no taskbar to read), waking `wake` with `message` when they
-    /// changed; the parts as last read of that taskbar, if any yet.
+    /// changed; the parts and timestamp of one sample of that taskbar, if
+    /// any yet.
     pub(super) fn watch(
         &mut self,
         content: Option<HWND>,
         wake: HWND,
         message: u32,
-    ) -> Option<Parts> {
+    ) -> Option<Sample> {
         let content = content.map_or(0, |window| window.0 as isize);
         {
             let mut ask = self.inner.ask.lock().unwrap();
@@ -122,6 +211,7 @@ impl Reader {
                 content,
                 wake: wake.0 as isize,
                 message,
+                requested: ask.requested,
                 fresh: ask.fresh || ask.content != content,
                 quit: false,
             };
@@ -143,9 +233,7 @@ impl Reader {
                 }
             }
         }
-        let read = *self.inner.read.lock().unwrap();
-        read.filter(|(of, _)| *of == content && content != 0)
-            .map(|(_, parts)| parts)
+        cached(&self.inner, content)
     }
 
     /// Reads no taskbar: the monitor left its own.
@@ -158,11 +246,14 @@ impl Reader {
     }
 
     /// Searches the taskbar again now: the shell's settings changed, and
-    /// with them maybe which parts show.
-    pub(super) fn refresh(&self) {
+    /// with them maybe which parts show. Returns the request ticket the
+    /// next full enumeration will cover.
+    pub(super) fn refresh(&self) -> u64 {
         let mut ask = self.inner.ask.lock().unwrap();
+        ask.requested = ask.requested.wrapping_add(1).max(1);
         ask.fresh = true;
         self.inner.asked.notify_all();
+        ask.requested
     }
 }
 
@@ -171,6 +262,74 @@ impl Drop for Reader {
         self.inner.ask.lock().unwrap().quit = true;
         self.inner.asked.notify_all();
     }
+}
+
+/// The parts and timestamp of one sample of `content`, from the same read.
+fn cached(inner: &Inner, content: isize) -> Option<Sample> {
+    let read = inner.read.lock().unwrap();
+    read.as_ref()
+        .filter(|stored| stored.content == content && content != 0)
+        .map(|stored| Sample {
+            parts: stored.parts,
+            tray: stored.tray.clone(),
+            at: stored.at,
+            ticket: stored.ticket,
+        })
+}
+
+/// The request captured before one query starts: the exact content window,
+/// wake target and ticket that query covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Request {
+    content: isize,
+    wake: isize,
+    message: u32,
+    search: bool,
+    ticket: u64,
+}
+
+/// Takes the pending request for a query; requests arriving while the query
+/// runs stay pending for the next one.
+fn capture(ask: &mut Ask) -> Request {
+    let request = Request {
+        content: ask.content,
+        wake: ask.wake,
+        message: ask.message,
+        search: ask.fresh,
+        ticket: ask.requested,
+    };
+    ask.fresh = false;
+    request
+}
+
+/// Publishes the result of one captured query under its own ticket and
+/// content window, never under a newer request.
+fn publish(inner: &Inner, request: Request, reading: Option<Reading>, at: Instant) -> bool {
+    let next = reading.map(|reading| Stored {
+        content: request.content,
+        parts: reading.parts,
+        tray: reading.tray,
+        at,
+        ticket: request.ticket,
+    });
+    let changed = {
+        let mut read = inner.read.lock().unwrap();
+        let changed = read.as_ref().map(|stored| (&stored.parts, &stored.tray))
+            != next.as_ref().map(|stored| (&stored.parts, &stored.tray));
+        *read = next;
+        changed
+    };
+    if changed && request.wake != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(request.wake as _)),
+                request.message,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+    changed
 }
 
 fn run(inner: &Inner) {
@@ -191,27 +350,17 @@ fn run(inner: &Inner) {
             ask = inner.asked.wait(ask).unwrap();
             continue;
         };
-        let asked = *ask;
-        ask.fresh = false;
+        let request = capture(&mut ask);
         drop(ask);
-        let parts = automation.read(&mut found, asked.content, asked.fresh);
-        let next = parts.map(|parts| (asked.content, parts));
-        let changed = {
-            let mut read = inner.read.lock().unwrap();
-            std::mem::replace(&mut *read, next) != next
-        };
-        if changed && asked.wake != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(asked.wake as _)),
-                    asked.message,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        }
+        let reading = automation.read(&mut found, request.content, request.search);
+        let at = Instant::now();
+        publish(inner, request, reading, at);
         ask = inner.ask.lock().unwrap();
-        if !ask.quit && !ask.fresh && ask.content == asked.content {
+        if !ask.quit
+            && !ask.fresh
+            && ask.content == request.content
+            && ask.requested == request.ticket
+        {
             ask = inner.asked.wait_timeout(ask, EVERY).unwrap().0;
         }
     }
@@ -224,20 +373,56 @@ fn run(inner: &Inner) {
 }
 
 /// The elements of a taskbar's content found by a search.
+struct TrayElement {
+    element: IUIAutomationElement,
+    kind: TrayKind,
+    marker: Option<GUID>,
+}
+
 struct Found {
     content: isize,
     /// The group of buttons, and the start button in it.
     buttons: Option<IUIAutomationElement>,
     start: Option<IUIAutomationElement>,
     widgets: Option<IUIAutomationElement>,
-    /// The element holding the notification area's buttons, and the first
-    /// of them.
+    /// The element holding the notification area's buttons, and its first
+    /// button by the exact tray automation ids.
     site: Option<IUIAutomationElement>,
     tray: Option<IUIAutomationElement>,
+    /// The explicit `SystemTray.*` direct children of `site` with their
+    /// read evidence, or none when that detail read failed or was incomplete.
+    tray_elements: Option<Vec<TrayElement>>,
     /// The notification area's buttons lie in the group of buttons, not
     /// beside it: both are read from the group's children.
     merged: bool,
     readings: u32,
+}
+
+/// One sample's parts together with its per-item tray controls.
+#[derive(Debug)]
+struct Reading {
+    parts: Parts,
+    tray: TrayRead,
+}
+
+impl Reading {
+    /// Pairs ordinary taskbar parts with the Separate tree's per-item
+    /// details. A known Separate tree with unavailable details stays
+    /// untrusted instead of becoming `tree: None`.
+    fn separate(parts: Parts, site_known: bool, items: Option<Vec<TrayItem>>) -> Self {
+        let tray = if site_known {
+            match items {
+                Some(items) => TrayRead {
+                    tree: Some(TrayTree::Separate),
+                    items,
+                },
+                None => TrayRead::separate_unavailable(),
+            }
+        } else {
+            TrayRead::default()
+        };
+        Self { parts, tray }
+    }
 }
 
 /// UI Automation, with what a search asks of it made once.
@@ -274,11 +459,12 @@ impl Automation {
             let placed = raw.Clone().ok()?;
             placed.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
             placed.AddProperty(UIA_ClassNamePropertyId).ok()?;
+            placed.AddProperty(UIA_ControlTypePropertyId).ok()?;
             let id = |id: &str| {
                 automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id))
             };
             let tray = automation
-                .CreateOrCondition(&id("SystemTrayIcon").ok()?, &id("NotifyItemIcon").ok()?)
+                .CreateOrCondition(&id(TRAY_IDS[0]).ok()?, &id(TRAY_IDS[1]).ok()?)
                 .ok()?;
             Some(Self {
                 walker: automation.RawViewWalker().ok()?,
@@ -303,15 +489,15 @@ impl Automation {
     /// Reads the parts of the taskbar content window `content`, with the
     /// elements `found` before, searched for anew when asked (`search`), when
     /// due, or when one went away; none when it could not be read.
-    fn read(&self, found: &mut Option<Found>, content: isize, search: bool) -> Option<Parts> {
+    fn read(&self, found: &mut Option<Found>, content: isize, search: bool) -> Option<Reading> {
         let due = found
             .as_ref()
             .is_none_or(|found| found.content != content || found.readings >= SEARCH_EVERY);
         if search || due {
             *found = self.search(content);
         }
-        if let Some(parts) = found.as_mut().and_then(|found| self.parts(found)) {
-            return Some(parts);
+        if let Some(reading) = found.as_mut().and_then(|found| self.parts(found)) {
+            return Some(reading);
         }
         // One went away: search once more.
         *found = self.search(content);
@@ -322,7 +508,7 @@ impl Automation {
         unsafe {
             let root = self.automation.ElementFromHandle(HWND(content as _)).ok()?;
             let site = self.first(&root, TreeScope_Children, &self.site);
-            let beside = site
+            let tray = site
                 .as_ref()
                 .and_then(|site| self.first(site, TreeScope_Children, &self.tray));
             let buttons = self.first(&root, TreeScope_Descendants, &self.buttons);
@@ -331,19 +517,131 @@ impl Automation {
                     .as_ref()
                     .and_then(|buttons| self.first(buttons, TreeScope_Children, condition))
             };
-            let merged = beside.is_none() && within(&self.tray).is_some();
+            let merged = tray.is_none() && within(&self.tray).is_some();
             let widgets = within(&self.widgets)
                 .or_else(|| self.first(&root, TreeScope_Descendants, &self.widgets));
+            let tray_elements = if merged {
+                None
+            } else {
+                site.as_ref().and_then(|site| self.separate_tray(site))
+            };
             Some(Found {
                 content,
                 start: within(&self.start),
                 buttons,
                 widgets,
                 site,
-                tray: beside,
+                tray,
+                tray_elements,
                 merged,
                 readings: 0,
             })
+        }
+    }
+
+    /// Every explicit `SystemTray.*` direct child of a Separate tree's
+    /// `InputSite`. The known TaskbarFrame wrapper stays out of the details
+    /// and any other direct child makes the read untrusted, so an unknown
+    /// tray control is never skipped while reservation is allowed.
+    fn separate_tray(&self, site: &IUIAutomationElement) -> Option<Vec<TrayElement>> {
+        unsafe {
+            let all = site
+                .FindAllBuildCache(TreeScope_Children, &self.any, &self.placed)
+                .ok()?;
+            let count = all.Length().ok()?;
+            let mut elements = Vec::with_capacity(usize::try_from(count).ok()?);
+            for index in 0..count {
+                let child = all.GetElement(index).ok()?;
+                let class = String::from_utf16_lossy(&child.CachedClassName().ok()?);
+                let frame_id = if class.starts_with(TRAY_PREFIX) || class == FRAME_CLASS {
+                    false
+                } else {
+                    child
+                        .CurrentAutomationId()
+                        .ok()
+                        .is_some_and(|id| String::from_utf16_lossy(&id) == FRAME_ID)
+                };
+                match separate_child_role(&class, frame_id) {
+                    SeparateChildRole::TaskbarFrame => continue,
+                    SeparateChildRole::Unknown => return None,
+                    SeparateChildRole::Tray => {
+                        let (kind, marker) = self.tray_detail(&child, &class);
+                        elements.push(TrayElement {
+                            element: child,
+                            kind,
+                            marker,
+                        });
+                    }
+                }
+            }
+            Some(elements)
+        }
+    }
+
+    fn tray_detail(&self, element: &IUIAutomationElement, class: &str) -> (TrayKind, Option<GUID>) {
+        let id = unsafe { element.CurrentAutomationId() }
+            .map(|id| String::from_utf16_lossy(&id))
+            .map_err(|_| ());
+        let help = unsafe { element.CurrentHelpText() }
+            .map(|help| String::from_utf16_lossy(&help))
+            .map_err(|_| ());
+        tray_detail_from(class, id, help, || self.tray_leaf(element))
+    }
+
+    /// Proves the raw leaf shape of a candidate `NotifyItemIcon` button:
+    /// either no raw children, or exactly one childless non-button Image
+    /// wholly inside the button. Any other node, type or failed read stays
+    /// protected.
+    fn tray_leaf(&self, element: &IUIAutomationElement) -> TrayLeaf {
+        unsafe {
+            if !matches!(
+                element.CachedControlType(),
+                Ok(kind) if kind == UIA_ButtonControlTypeId
+            ) {
+                return TrayLeaf::Other;
+            }
+            let Ok(children) =
+                element.FindAllBuildCache(TreeScope_Children, &self.any, &self.placed)
+            else {
+                return TrayLeaf::Other;
+            };
+            let Ok(count) = children.Length() else {
+                return TrayLeaf::Other;
+            };
+            if count == 0 {
+                return TrayLeaf::Empty;
+            }
+            if count != 1 {
+                return TrayLeaf::Other;
+            }
+            let Ok(child) = children.GetElement(0) else {
+                return TrayLeaf::Other;
+            };
+            if !matches!(
+                child.CachedControlType(),
+                Ok(kind) if kind == UIA_ImageControlTypeId
+            ) {
+                return TrayLeaf::Other;
+            }
+            let childless = child
+                .FindAllBuildCache(TreeScope_Children, &self.any, &self.raw)
+                .ok()
+                .and_then(|nested| nested.Length().ok())
+                == Some(0);
+            if !childless {
+                return TrayLeaf::Other;
+            }
+            let (Ok(outer), Ok(inner)) = (
+                element.CachedBoundingRectangle(),
+                child.CachedBoundingRectangle(),
+            ) else {
+                return TrayLeaf::Other;
+            };
+            if inside_rect(outer, inner) {
+                TrayLeaf::SingleImage
+            } else {
+                TrayLeaf::Other
+            }
         }
     }
 
@@ -356,28 +654,34 @@ impl Automation {
         unsafe { within.FindFirstBuildCache(scope, condition, &self.raw) }.ok()
     }
 
-    /// Where the elements found lie now; none when one went away.
-    fn parts(&self, found: &mut Found) -> Option<Parts> {
+    /// Where the elements found lie now, with the visible tray controls of
+    /// this batch; none when one went away.
+    fn parts(&self, found: &mut Found) -> Option<Reading> {
         found.readings += 1;
         if !found.merged && found.readings.is_multiple_of(TRAY_EVERY) {
-            found.tray = found
-                .site
-                .as_ref()
-                .and_then(|site| self.first(site, TreeScope_Children, &self.tray));
+            let site = found.site.as_ref();
+            found.tray = site.and_then(|site| self.first(site, TreeScope_Children, &self.tray));
+            found.tray_elements = site.and_then(|site| self.separate_tray(site));
         }
         let group = place(found.buttons.as_ref())?;
         let widgets = place(found.widgets.as_ref())?;
         let start = place(found.start.as_ref())?;
         if found.merged {
-            let (buttons, tray) = match (found.buttons.as_ref(), group) {
+            let (buttons, tray_items) = match (found.buttons.as_ref(), group) {
                 (Some(within), Some(bounds)) => self.split(within, bounds, widgets)?,
-                _ => (None, None),
+                _ => (None, Vec::new()),
             };
-            return Some(Parts {
-                buttons,
-                start,
-                widgets,
-                tray,
+            return Some(Reading {
+                parts: Parts {
+                    buttons,
+                    start,
+                    widgets,
+                    tray: tray_span_items(&tray_items),
+                },
+                tray: TrayRead {
+                    tree: Some(TrayTree::Merged),
+                    items: tray_items,
+                },
             });
         }
         let buttons = match (&found.buttons, group, widgets) {
@@ -386,13 +690,183 @@ impl Automation {
             }
             (_, group, _) => group,
         };
-        Some(Parts {
-            buttons,
-            start,
-            widgets,
-            tray: place(found.tray.as_ref())?,
-        })
+        let tray = place(found.tray.as_ref())?;
+        let items = found
+            .tray_elements
+            .as_ref()
+            .and_then(|entries| separate_items(entries));
+        Some(Reading::separate(
+            Parts {
+                buttons,
+                start,
+                widgets,
+                tray,
+            },
+            found.site.is_some(),
+            items,
+        ))
     }
+}
+
+/// Builds the visible per-item controls of a Separate tree from its stored
+/// `SystemTray.*` direct children. A failed rectangle read makes the details
+/// untrusted without discarding the ordinary parts.
+fn separate_items(entries: &[TrayElement]) -> Option<Vec<TrayItem>> {
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let rect = place(Some(&entry.element))?;
+        if let Some(rect) = rect {
+            items.push(TrayItem {
+                rect,
+                kind: entry.kind,
+                marker: entry.marker,
+            });
+        }
+    }
+    Some(items)
+}
+
+/// The span of every visible notification-area control in a batch.
+fn tray_span_items(items: &[TrayItem]) -> Option<[i32; 4]> {
+    let mut span: Option<[i32; 4]> = None;
+    for item in items {
+        let rect = item.rect;
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            continue;
+        }
+        span = Some(span.map_or(rect, |span| {
+            [
+                span[0].min(rect[0]),
+                span[1].min(rect[1]),
+                span[2].max(rect[2]),
+                span[3].max(rect[3]),
+            ]
+        }));
+    }
+    span
+}
+
+/// A GUID dedicated to a tray control when UIA exposes one as its
+/// automation id or help text.
+fn guid_from_text(text: &str) -> Option<GUID> {
+    let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let trimmed = trimmed.strip_prefix('{').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('}').unwrap_or(trimmed);
+    let mut digits = [0u8; 32];
+    let mut len = 0usize;
+    for c in trimmed.chars() {
+        if c == '-' {
+            continue;
+        }
+        if !c.is_ascii_hexdigit() || len == 32 {
+            return None;
+        }
+        digits[len] = c as u8;
+        len += 1;
+    }
+    if len != 32 {
+        return None;
+    }
+    let text = std::str::from_utf8(&digits).ok()?;
+    u128::from_str_radix(text, 16).ok().map(GUID::from_u128)
+}
+
+/// What a notification-area control is from its class, identifier and help
+/// text reads. A failed identifier read is never a candidate; a failed help
+/// read without a reliable GUID marker also stays protected, while a successful
+/// empty or GUID-less help text still allows the existing rectangle matching.
+fn tray_detail_from(
+    class: &str,
+    id: Result<String, ()>,
+    help: Result<String, ()>,
+    leaf: impl FnOnce() -> TrayLeaf,
+) -> (TrayKind, Option<GUID>) {
+    let Ok(id) = id else {
+        return (classify_tray(class, "", TrayLeaf::Other), None);
+    };
+    let id_marker = guid_from_text(&id);
+    let marker = id_marker.or_else(|| help.as_ref().ok().and_then(|text| guid_from_text(text)));
+    let leaf = if (marker.is_some() || help.is_ok())
+        && id.eq_ignore_ascii_case("NotifyItemIcon")
+        && protected_tray_kind(class, &id).is_none()
+    {
+        leaf()
+    } else {
+        TrayLeaf::Other
+    };
+    (classify_tray(class, &id, leaf), marker)
+}
+
+/// The prefix of the classes of the notification area's buttons, the clock
+/// and the show desktop button among them (`SystemTray.NormalButton`,
+/// `SystemTray.OmniButtonLeft`, …).
+const TRAY_PREFIX: &str = "SystemTray.";
+/// The exact notification-area automation ids used to find its first button.
+const TRAY_IDS: [&str; 2] = ["SystemTrayIcon", "NotifyItemIcon"];
+/// The known non-tray wrapper among a Separate tree's `InputSite` children.
+const FRAME_CLASS: &str = "Taskbar.TaskbarFrameAutomationPeer";
+const FRAME_ID: &str = "TaskbarFrame";
+
+/// What one raw direct child of a Separate tree's `InputSite` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeparateChildRole {
+    TaskbarFrame,
+    Tray,
+    Unknown,
+}
+
+fn separate_child_role(class: &str, frame_id: bool) -> SeparateChildRole {
+    if class.starts_with(TRAY_PREFIX) {
+        SeparateChildRole::Tray
+    } else if class == FRAME_CLASS || frame_id {
+        SeparateChildRole::TaskbarFrame
+    } else {
+        SeparateChildRole::Unknown
+    }
+}
+
+/// Kinds that can never stand for an owned placeholder, from class and id.
+fn protected_tray_kind(class: &str, id: &str) -> Option<TrayKind> {
+    let class = class.to_ascii_lowercase();
+    let id = id.to_ascii_lowercase();
+    let has = |needle: &str| class.contains(needle) || id.contains(needle);
+    if has("clock") || has("time") {
+        Some(TrayKind::Clock)
+    } else if has("overflow") || has("showhidden") || has("chevron") || has("morebuttons") {
+        Some(TrayKind::Overflow)
+    } else if has("container") {
+        Some(TrayKind::Container)
+    } else {
+        None
+    }
+}
+
+/// What a notification-area control is from its class, identifier and proven
+/// leaf shape. Only a `NotifyItemIcon` button with the existing childless
+/// leaf path or exactly one contained childless Image may stand for an owned
+/// placeholder; clocks, the overflow entry, containers, `SystemTrayIcon`
+/// (including with an Image) and unknown controls stay protected.
+fn classify_tray(class: &str, id: &str, leaf: TrayLeaf) -> TrayKind {
+    if let Some(kind) = protected_tray_kind(class, id) {
+        return kind;
+    }
+    if id.eq_ignore_ascii_case("NotifyItemIcon")
+        && matches!(leaf, TrayLeaf::Empty | TrayLeaf::SingleImage)
+    {
+        TrayKind::NotificationIcon
+    } else {
+        TrayKind::Other
+    }
+}
+
+/// Whether `inner` shows and lies wholly within `outer`.
+fn inside_rect(outer: RECT, inner: RECT) -> bool {
+    inner.right > inner.left
+        && inner.bottom > inner.top
+        && outer.left <= inner.left
+        && outer.top <= inner.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
 }
 
 impl Automation {
@@ -426,43 +900,47 @@ impl Automation {
         }))
     }
 
-    /// Where the task buttons and the notification area's buttons lie in
-    /// the group `within` that holds both (`bounds`, where it lies), the
-    /// widgets button there (`widgets`) apart; none when a child could not
-    /// be read.
+    /// Where the task buttons lie in the group `within` that holds both
+    /// (`bounds`, where it lies), with the visible notification-area controls
+    /// themselves; none when a child could not be read.
     fn split(
         &self,
         within: &IUIAutomationElement,
         bounds: [i32; 4],
         widgets: Option<[i32; 4]>,
-    ) -> Option<Split> {
+    ) -> Option<(Option<[i32; 4]>, Vec<TrayItem>)> {
         unsafe {
             let all = within
                 .FindAllBuildCache(TreeScope_Children, &self.any, &self.placed)
                 .ok()?;
             let count = all.Length().ok()?;
             let mut children = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            let mut tray = Vec::new();
             for index in 0..count {
                 let child = all.GetElement(index).ok()?;
                 let class = child.CachedClassName().ok()?;
-                let tray = String::from_utf16_lossy(&class).starts_with(TRAY_PREFIX);
+                let class = String::from_utf16_lossy(&class);
+                let in_tray = class.starts_with(TRAY_PREFIX);
                 let RECT {
                     left,
                     top,
                     right,
                     bottom,
                 } = child.CachedBoundingRectangle().ok()?;
-                children.push((tray, [left, top, right, bottom]));
+                let rect = [left, top, right, bottom];
+                children.push((in_tray, rect));
+                let shows = rect[2] > rect[0] && rect[3] > rect[1];
+                let inside = (0..2).all(|i| bounds[i] <= rect[i] && rect[i + 2] <= bounds[i + 2]);
+                if in_tray && shows && inside {
+                    let (kind, marker) = self.tray_detail(&child, &class);
+                    tray.push(TrayItem { rect, kind, marker });
+                }
             }
-            Some(split_group(bounds, widgets, children))
+            let (buttons, _) = split_group(bounds, widgets, children);
+            Some((buttons, tray))
         }
     }
 }
-
-/// The prefix of the classes of the notification area's buttons, the clock
-/// and the show desktop button among them (`SystemTray.NormalButton`,
-/// `SystemTray.OmniButtonLeft`, …).
-const TRAY_PREFIX: &str = "SystemTray.";
 
 /// Where the task buttons and the tray's buttons lie, each as one span.
 type Split = (Option<[i32; 4]>, Option<[i32; 4]>);
@@ -516,7 +994,456 @@ fn place(element: Option<&IUIAutomationElement>) -> Option<Option<[i32; 4]>> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_group;
+    use super::{
+        FRAME_ID, Inner, Parts, Reading, Request, SeparateChildRole, Stored, TRAY_IDS, TRAY_PREFIX,
+        TrayItem, TrayKind, TrayLeaf, TrayRead, TrayTree, cached, capture, classify_tray,
+        guid_from_text, inside_rect, publish, separate_child_role, split_group, tray_detail_from,
+        tray_span_items,
+    };
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn tray_controls_are_classified_conservatively_for_both_trees() {
+        assert_eq!(
+            classify_tray("SystemTray.NormalButton", "NotifyItemIcon", TrayLeaf::Empty),
+            TrayKind::NotificationIcon
+        );
+        assert_eq!(
+            classify_tray(
+                "SystemTray.NormalButton",
+                "NotifyItemIcon",
+                TrayLeaf::SingleImage
+            ),
+            TrayKind::NotificationIcon
+        );
+        assert_eq!(
+            classify_tray("SystemTray.NormalButton", "NotifyItemIcon", TrayLeaf::Other),
+            TrayKind::Other
+        );
+        // SystemTrayIcon is never excludable, even with a single contained
+        // Image or a childless button.
+        assert_eq!(
+            classify_tray("SystemTray.NormalButton", "SystemTrayIcon", TrayLeaf::Empty),
+            TrayKind::Other
+        );
+        assert_eq!(
+            classify_tray(
+                "SystemTray.NormalButton",
+                "SystemTrayIcon",
+                TrayLeaf::SingleImage
+            ),
+            TrayKind::Other
+        );
+        assert_eq!(
+            classify_tray("SystemTray.Container", "SystemTrayIcon", TrayLeaf::Other),
+            TrayKind::Container
+        );
+        assert_eq!(
+            classify_tray(
+                "SystemTray.NormalButton",
+                "SystemTrayClock",
+                TrayLeaf::Other
+            ),
+            TrayKind::Clock
+        );
+        assert_eq!(
+            classify_tray(
+                "SystemTray.OmniButtonLeft",
+                "OverflowButton",
+                TrayLeaf::Other
+            ),
+            TrayKind::Overflow
+        );
+        assert_eq!(
+            classify_tray("SystemTray.NormalButton", "CustomIcon", TrayLeaf::Other),
+            TrayKind::Other
+        );
+        assert_eq!(
+            classify_tray(
+                "SystemTray.ShowDesktopButton",
+                "SystemTrayIcon",
+                TrayLeaf::SingleImage
+            ),
+            TrayKind::Other
+        );
+        assert!(inside_rect(
+            RECT {
+                left: 1806,
+                top: 1380,
+                right: 1846,
+                bottom: 1440,
+            },
+            RECT {
+                left: 1816,
+                top: 1400,
+                right: 1836,
+                bottom: 1420,
+            }
+        ));
+        assert!(!inside_rect(
+            RECT {
+                left: 1806,
+                top: 1380,
+                right: 1846,
+                bottom: 1440,
+            },
+            RECT {
+                left: 1816,
+                top: 1400,
+                right: 1850,
+                bottom: 1420,
+            }
+        ));
+        let guid = windows::core::GUID::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        let text = "{12345678-9abc-def0-1234-56789abcdef0}";
+        assert_eq!(
+            guid_from_text(text).map(|value| value.to_u128()),
+            Some(guid.to_u128())
+        );
+        assert_eq!(guid_from_text("NotifyItemIcon"), None);
+        let items = [
+            TrayItem {
+                rect: [850, 10, 882, 38],
+                kind: TrayKind::NotificationIcon,
+                marker: None,
+            },
+            TrayItem {
+                rect: [1010, 0, 1110, 48],
+                kind: TrayKind::Clock,
+                marker: None,
+            },
+        ];
+        assert_eq!(tray_span_items(&items), Some([850, 0, 1110, 48]));
+    }
+
+    #[test]
+    fn tray_detail_keeps_failed_reads_protected_but_accepts_empty_help() {
+        let class = "SystemTray.NormalButton";
+        let id = || Ok::<_, ()>("NotifyItemIcon".to_owned());
+        // A real candidate whose help read fails has no reliable marker and
+        // must not be probed as an excludable leaf.
+        assert_eq!(
+            tray_detail_from(class, id(), Err(()), || panic!(
+                "failed help must stay protected"
+            )),
+            (TrayKind::Other, None)
+        );
+        // A successful help read with no GUID may still match exactly by its
+        // rectangle, as before.
+        for help in ["", "  ", "notification icon"] {
+            assert_eq!(
+                tray_detail_from(class, id(), Ok(help.to_owned()), || TrayLeaf::SingleImage,),
+                (TrayKind::NotificationIcon, None)
+            );
+        }
+        let guid = windows::core::GUID::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        let text = "{12345678-9abc-def0-1234-56789abcdef0}";
+        assert_eq!(
+            tray_detail_from(class, id(), Ok(text.to_owned()), || TrayLeaf::Empty,),
+            (TrayKind::NotificationIcon, Some(guid))
+        );
+        // A failed identifier read is never a candidate, even with help text.
+        assert_eq!(
+            tray_detail_from(class, Err(()), Ok(text.to_owned()), || panic!(
+                "failed id must stay protected"
+            ),),
+            (TrayKind::Other, None)
+        );
+        // Protected controls stay protected in both trees.
+        for (class, id, expected) in [
+            (
+                "SystemTray.Container",
+                "SystemTrayIcon",
+                TrayKind::Container,
+            ),
+            (
+                "SystemTray.OmniButtonLeft",
+                "OverflowButton",
+                TrayKind::Overflow,
+            ),
+            (
+                "SystemTray.NormalButton",
+                "SystemTrayClock",
+                TrayKind::Clock,
+            ),
+            ("SystemTray.NormalButton", "SystemTrayIcon", TrayKind::Other),
+        ] {
+            assert_eq!(
+                tray_detail_from(class, Ok(id.to_owned()), Ok(String::new()), || {
+                    TrayLeaf::SingleImage
+                },),
+                (expected, None),
+                "{class} {id}"
+            );
+        }
+    }
+
+    /// One observed InputSite direct child for the deterministic Separate
+    /// case; the real view is 19 raw children: one full-bar TaskbarFrame and
+    /// eighteen SystemTray.* buttons, ten NotifyItemIcon + Image.
+    struct SimChild {
+        class: &'static str,
+        id: &'static str,
+        rect: [i32; 4],
+        leaf: TrayLeaf,
+    }
+
+    #[test]
+    fn separate_prefers_first_exact_button_and_never_trusts_unknown_or_failed_details() {
+        let children = [
+            SimChild {
+                class: "Taskbar.TaskbarFrameAutomationPeer",
+                id: FRAME_ID,
+                rect: [0, 1380, 2560, 1440],
+                leaf: TrayLeaf::Other,
+            },
+            SimChild {
+                class: "SystemTray.NormalButton",
+                id: "SystemTrayIcon",
+                rect: [1766, 1380, 1806, 1440],
+                leaf: TrayLeaf::Empty,
+            },
+            SimChild {
+                class: "SystemTray.NormalButton",
+                id: "NotifyItemIcon",
+                rect: [1806, 1380, 1846, 1440],
+                leaf: TrayLeaf::SingleImage,
+            },
+            // Beyond the real InputSite rectangle (right 2048, bottom 1428):
+            // its button rectangle still belongs to the tray details.
+            SimChild {
+                class: "SystemTray.NormalButton",
+                id: "NotifyItemIcon",
+                rect: [2046, 1380, 2086, 1440],
+                leaf: TrayLeaf::SingleImage,
+            },
+            SimChild {
+                class: "SystemTray.NormalButton",
+                id: "SystemTrayIcon",
+                rect: [2206, 1380, 2246, 1440],
+                leaf: TrayLeaf::SingleImage,
+            },
+            SimChild {
+                class: "SystemTray.OmniButton",
+                id: "SystemTrayIcon",
+                rect: [2454, 1380, 2540, 1440],
+                leaf: TrayLeaf::Other,
+            },
+            SimChild {
+                class: "SystemTray.ShowDesktopButton",
+                id: "SystemTrayIcon",
+                rect: [2545, 1380, 2560, 1440],
+                leaf: TrayLeaf::Other,
+            },
+        ];
+        assert_eq!(
+            separate_child_role(children[0].class, children[0].id == FRAME_ID),
+            SeparateChildRole::TaskbarFrame
+        );
+        assert_eq!(
+            separate_child_role(children[1].class, false),
+            SeparateChildRole::Tray
+        );
+        assert_eq!(
+            separate_child_role("Taskbar.Unknown", false),
+            SeparateChildRole::Unknown
+        );
+        // The ordinary boundary is the first direct child matching the exact
+        // automation-id predicate, not the Frame at x=0 or InputSite bounds.
+        let first = children
+            .iter()
+            .find(|child| TRAY_IDS.contains(&child.id))
+            .expect("first tray button");
+        assert_eq!(first.rect, [1766, 1380, 1806, 1440]);
+        let items: Vec<_> = children
+            .iter()
+            .filter(|child| child.class.starts_with(TRAY_PREFIX))
+            .map(|child| TrayItem {
+                rect: child.rect,
+                kind: classify_tray(child.class, child.id, child.leaf),
+                marker: None,
+            })
+            .collect();
+        assert_eq!(tray_span_items(&items), Some([1766, 1380, 2560, 1440]));
+        let ordinary = Parts {
+            buttons: Some([100, 1380, 1766, 1440]),
+            start: Some([100, 1380, 145, 1440]),
+            widgets: None,
+            tray: Some(first.rect),
+        };
+        let reading = Reading::separate(ordinary, true, Some(items));
+        assert_eq!(reading.parts.tray, Some([1766, 1380, 1806, 1440]));
+        assert_eq!(reading.tray.tree, Some(TrayTree::Separate));
+        assert_eq!(
+            tray_span_items(&reading.tray.items),
+            Some([1766, 1380, 2560, 1440])
+        );
+        assert_eq!(reading.tray.items[0].kind, TrayKind::Other);
+        assert_eq!(reading.tray.items[1].kind, TrayKind::NotificationIcon);
+        assert_eq!(
+            reading.tray.items[2].kind,
+            TrayKind::NotificationIcon,
+            "a NotifyItemIcon beyond InputSite right/bottom is still visible UIA"
+        );
+        assert_eq!(reading.tray.items[3].kind, TrayKind::Other);
+        // Detail failure keeps the ordinary boundary and marks the known
+        // Separate tree untrusted instead of tree: None.
+        let failed = Reading::separate(ordinary, true, None);
+        assert_eq!(failed.parts.tray, Some([1766, 1380, 1806, 1440]));
+        assert_eq!(failed.tray.tree, Some(TrayTree::Separate));
+        assert!(failed.tray.items.is_empty());
+    }
+
+    #[test]
+    fn a_sample_pairs_coordinates_with_its_timestamp_and_ticket() {
+        let inner = Inner::default();
+        let at = Instant::now();
+        let parts = Parts {
+            buttons: Some([0, 0, 10, 10]),
+            ..Default::default()
+        };
+        let tray = TrayRead {
+            tree: Some(TrayTree::Separate),
+            items: vec![TrayItem {
+                rect: [0, 0, 10, 10],
+                kind: TrayKind::NotificationIcon,
+                marker: None,
+            }],
+        };
+        *inner.read.lock().unwrap() = Some(Stored {
+            content: 7,
+            parts,
+            tray: tray.clone(),
+            at,
+            ticket: 4,
+        });
+        let sample = cached(&inner, 7).expect("sample");
+        assert_eq!(sample.parts, parts);
+        assert_eq!(sample.tray, tray);
+        assert_eq!(sample.at, at);
+        assert_eq!(sample.ticket, 4);
+        assert!(cached(&inner, 8).is_none());
+        assert!(cached(&inner, 0).is_none());
+        // A new sample replaces the coordinates, timestamp and ticket.
+        let later = at + Duration::from_millis(200);
+        let moved = Parts {
+            buttons: Some([0, 0, 20, 10]),
+            ..Default::default()
+        };
+        *inner.read.lock().unwrap() = Some(Stored {
+            content: 7,
+            parts: moved,
+            tray: tray.clone(),
+            at: later,
+            ticket: 5,
+        });
+        let sample = cached(&inner, 7).expect("replacement");
+        assert_eq!(sample.parts, moved);
+        assert_eq!(sample.tray, tray);
+        assert_eq!(sample.at, later);
+        assert_eq!(sample.ticket, 5);
+    }
+
+    #[test]
+    fn old_query_publishes_its_own_ticket_and_new_requests_coalesce() {
+        let reader = super::Reader::default();
+        let inner = reader.inner.clone();
+        {
+            let mut ask = inner.ask.lock().unwrap();
+            ask.content = 7;
+        }
+        let base = Instant::now();
+        let reading = |buttons| Reading {
+            parts: Parts {
+                buttons: Some(buttons),
+                ..Default::default()
+            },
+            tray: TrayRead::default(),
+        };
+
+        // Request 1 is captured by a query that is still running when the
+        // placeholder changes and the Worker requests ticket 2.
+        let first = reader.refresh();
+        assert_eq!(first, 1);
+        let mut ask = inner.ask.lock().unwrap();
+        let query_one = capture(&mut ask);
+        assert_eq!(
+            query_one,
+            Request {
+                content: 7,
+                wake: 0,
+                message: 0,
+                search: true,
+                ticket: first,
+            }
+        );
+        drop(ask);
+        let second = reader.refresh();
+        assert_eq!(second, 2);
+
+        // Publishing the old query after the change carries only its own
+        // ticket, never the latest request.
+        publish(&inner, query_one, Some(reading([1, 0, 10, 10])), base);
+        let sample = cached(&inner, 7).expect("old query sample");
+        assert_eq!(sample.ticket, first);
+        assert_ne!(sample.ticket, second);
+
+        // The new request is still fresh: the next query captures it.
+        let mut ask = inner.ask.lock().unwrap();
+        let query_two = capture(&mut ask);
+        assert!(query_two.search);
+        assert_eq!(query_two.ticket, second);
+        drop(ask);
+        publish(
+            &inner,
+            query_two,
+            Some(reading([1, 0, 20, 10])),
+            base + Duration::from_millis(10),
+        );
+        assert_eq!(cached(&inner, 7).expect("covering sample").ticket, second);
+
+        // Requests made while idle coalesce into the latest captured ticket.
+        let third = reader.refresh();
+        let fourth = reader.refresh();
+        assert!(fourth > third);
+        let mut ask = inner.ask.lock().unwrap();
+        let query_three = capture(&mut ask);
+        assert!(query_three.search);
+        assert_eq!(query_three.ticket, fourth);
+        drop(ask);
+        publish(
+            &inner,
+            query_three,
+            Some(reading([1, 0, 30, 10])),
+            base + Duration::from_millis(20),
+        );
+        let sample = cached(&inner, 7).expect("coalesced sample");
+        assert_eq!(sample.ticket, fourth);
+        assert_eq!(sample.parts.buttons, Some([1, 0, 30, 10]));
+
+        // The captured content window is published with the query too; a
+        // sample for another host is not visible under the old window.
+        inner.ask.lock().unwrap().content = 8;
+        let fifth = reader.refresh();
+        assert!(fifth > fourth);
+        let mut ask = inner.ask.lock().unwrap();
+        let query_four = capture(&mut ask);
+        assert_eq!(query_four.content, 8);
+        assert_eq!(query_four.ticket, fifth);
+        assert!(query_four.search);
+        drop(ask);
+        publish(
+            &inner,
+            query_four,
+            Some(reading([2, 0, 40, 10])),
+            base + Duration::from_millis(30),
+        );
+        assert!(cached(&inner, 7).is_none());
+        let sample = cached(&inner, 8).expect("new host sample");
+        assert_eq!(sample.ticket, fifth);
+        assert_eq!(sample.parts.buttons, Some([2, 0, 40, 10]));
+    }
 
     /// A child along a taskbar 2112 to 2160 down the screen.
     fn at(tray: bool, from: i32, to: i32) -> (bool, [i32; 4]) {

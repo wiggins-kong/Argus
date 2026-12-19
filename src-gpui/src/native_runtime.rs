@@ -99,6 +99,9 @@ pub enum DesktopMonitorEvent {
     /// A button went down on the monitor: the card that resting there
     /// opened goes.
     Press,
+    /// The native window was destroyed with its desktop owner (Explorer
+    /// restarted): remove the stale open window and rebuild once.
+    Gone(isize),
 }
 
 #[derive(Clone, Debug)]

@@ -821,7 +821,8 @@ impl Desktop {
         let desktop = self.held.settings.desktop_monitor.clone();
         let wanted = desktop.enabled && !desktop.metrics.is_empty();
         if !wanted {
-            if let Some(Open { window, .. }) = self.monitors.desk.take() {
+            if let Some(Open { window, view }) = self.monitors.desk.take() {
+                crate::shell::desk::forget(view.read(cx).hwnd);
                 crate::shell::set_desktop_monitor_shown(false);
                 desk::clear_width_cache();
                 let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -1144,6 +1145,25 @@ impl Desktop {
         use crate::native_runtime::{DeskMenuAction, DesktopMonitorEvent};
         let current = &self.held.settings.desktop_monitor;
         let patch = match event {
+            DesktopMonitorEvent::Gone(owner) => {
+                let matches = self
+                    .monitors
+                    .desk
+                    .as_ref()
+                    .is_some_and(|Open { view, .. }| view.read(cx).hwnd.raw() == *owner);
+                if !matches {
+                    return;
+                }
+                if let Some(Open { view, .. }) = self.monitors.desk.take() {
+                    crate::shell::desk::forget(view.read(cx).hwnd);
+                }
+                crate::shell::set_desktop_monitor_shown(false);
+                let desktop = self.held.settings.desktop_monitor.clone();
+                if desktop.enabled && !desktop.metrics.is_empty() {
+                    self.update_desk_monitor(cx);
+                }
+                return;
+            }
             DesktopMonitorEvent::Rest => return self.desk_card(true, window, cx),
             DesktopMonitorEvent::Press => return self.desk_card(false, window, cx),
             DesktopMonitorEvent::Moved(position) => crate::settings::DesktopMonitorPatch {

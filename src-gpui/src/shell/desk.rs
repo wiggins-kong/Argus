@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 /// The window cannot be dragged.
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -42,6 +42,122 @@ static CLICKED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Wake the view even if neither the readings nor the window size changed.
 /// A burst of broadcasts only needs the latest display layout.
 static DISPLAY_CHANGES: Mutex<Option<(isize, smol::channel::Sender<()>)>> = Mutex::new(None);
+
+/// Bounded rechecks after foreground and minimize transitions: the first
+/// event of a batch fixes these deadlines, later events only mark a trailing
+/// recheck. `ORDER_TAIL_TIMER` runs once after a busy batch and then stops.
+const ORDER_TIMERS: [(usize, u32); 3] = [(0x4453_4B11, 80), (0x4453_4B12, 200), (0x4453_4B13, 380)];
+const ORDER_TAIL_TIMER: usize = 0x4453_4B14;
+const ORDER_TAIL_DELAY: u32 = 80;
+const ORDER_ALL_TIMERS: [usize; 4] = [
+    ORDER_TIMERS[0].0,
+    ORDER_TIMERS[1].0,
+    ORDER_TIMERS[2].0,
+    ORDER_TAIL_TIMER,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerPhase {
+    Idle,
+    Batch,
+    Tail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerStep {
+    Ignore,
+    Settle,
+    SettleAndTail,
+    SettleAndStop,
+}
+
+struct ReorderTimers {
+    hwnd: isize,
+    phase: TimerPhase,
+    trailing: bool,
+}
+
+impl ReorderTimers {
+    const fn new() -> Self {
+        Self {
+            hwnd: 0,
+            phase: TimerPhase::Idle,
+            trailing: false,
+        }
+    }
+
+    /// The first event of a batch arms its fixed timers; later events only
+    /// mark a needed trailing recheck and never move the deadlines.
+    fn event(&mut self, hwnd: isize) -> bool {
+        if self.hwnd == hwnd && self.phase == TimerPhase::Batch {
+            self.trailing = true;
+            return false;
+        }
+        if self.hwnd == hwnd && self.phase == TimerPhase::Tail {
+            return false;
+        }
+        self.hwnd = hwnd;
+        self.phase = TimerPhase::Batch;
+        self.trailing = false;
+        true
+    }
+
+    fn timer(&mut self, hwnd: isize, id: usize) -> TimerStep {
+        if self.hwnd != hwnd || self.phase == TimerPhase::Idle {
+            return TimerStep::Ignore;
+        }
+        match (self.phase, id) {
+            (TimerPhase::Batch, id) if id == ORDER_TIMERS[2].0 => {
+                if self.trailing {
+                    self.trailing = false;
+                    self.phase = TimerPhase::Tail;
+                    TimerStep::SettleAndTail
+                } else {
+                    self.phase = TimerPhase::Idle;
+                    TimerStep::SettleAndStop
+                }
+            }
+            (TimerPhase::Batch, id) if id == ORDER_TIMERS[0].0 || id == ORDER_TIMERS[1].0 => {
+                TimerStep::Settle
+            }
+            (TimerPhase::Tail, id) if id == ORDER_TAIL_TIMER => {
+                self.trailing = false;
+                self.phase = TimerPhase::Idle;
+                TimerStep::SettleAndStop
+            }
+            _ => TimerStep::Ignore,
+        }
+    }
+
+    fn clear(&mut self, hwnd: isize) -> bool {
+        if self.hwnd != hwnd {
+            return false;
+        }
+        self.hwnd = 0;
+        self.phase = TimerPhase::Idle;
+        self.trailing = false;
+        true
+    }
+
+    fn tail_failed(&mut self, hwnd: isize) {
+        if self.hwnd == hwnd && self.phase == TimerPhase::Tail {
+            self.phase = TimerPhase::Idle;
+            self.trailing = false;
+        }
+    }
+}
+
+static REORDER_TIMERS: Mutex<ReorderTimers> = Mutex::new(ReorderTimers::new());
+
+#[derive(Clone, Copy)]
+struct Order {
+    hwnd: isize,
+    topmost: bool,
+    test: bool,
+}
+
+/// The open desktop monitor whose ordinary z-order follows the desktop.
+static ORDER: Mutex<Option<Order>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 struct Press {
@@ -79,6 +195,403 @@ fn emit(event: crate::native_runtime::DesktopMonitorEvent) {
     }
 }
 
+fn is_test() -> bool {
+    std::env::args().any(|arg| arg == "--test")
+}
+
+fn progman() -> Option<HWND> {
+    let shell = unsafe { GetShellWindow() };
+    if shell.0.is_null() || !unsafe { IsWindow(Some(shell)).as_bool() } {
+        return None;
+    }
+    (class_name(shell) == "Progman").then_some(shell)
+}
+
+fn desktop_owner_of(hwnd: HWND) -> isize {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) }
+}
+
+fn owner_window(hwnd: HWND) -> Option<HWND> {
+    unsafe { GetWindow(hwnd, GW_OWNER) }
+        .ok()
+        .filter(|owner| !owner.0.is_null())
+}
+
+fn detach_desktop_owner(hwnd: HWND) -> bool {
+    if desktop_owner_of(hwnd) == 0 && owner_window(hwnd).is_none() {
+        return true;
+    }
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+    }
+    desktop_owner_of(hwnd) == 0 && owner_window(hwnd).is_none()
+}
+
+fn attach_desktop_owner(hwnd: HWND, progman: HWND) -> bool {
+    if desktop_owner_of(hwnd) != progman.0 as isize || owner_window(hwnd) != Some(progman) {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, progman.0 as isize);
+        }
+    }
+    desktop_owner_of(hwnd) == progman.0 as isize && owner_window(hwnd) == Some(progman)
+}
+
+fn main_window() -> Option<HWND> {
+    RUNTIME.host.get()?.get_window("main")?.hwnd().ok()
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let length = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..length.min(buf.len())])
+}
+
+fn is_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "NarratorHelperWindow"
+            | "IME"
+            | "MSCTFIME UI"
+    )
+}
+
+fn ordinary_parts(
+    visible: bool,
+    iconic: bool,
+    ex_style: u32,
+    class: &str,
+    style: u32,
+    titled: bool,
+    main: bool,
+) -> bool {
+    if !visible || iconic {
+        return false;
+    }
+    if ex_style & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    if is_shell_class(class) {
+        return false;
+    }
+    let has_frame = style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0;
+    has_frame || titled || main
+}
+
+/// Whether `hwnd` is an ordinary application window that covers the desktop.
+fn ordinary_window(hwnd: HWND, main: Option<HWND>, class: &str) -> bool {
+    if crate::activation::cloaked(hwnd) {
+        return false;
+    }
+    unsafe {
+        ordinary_parts(
+            IsWindowVisible(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            class,
+            GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+            GetWindowTextLengthW(hwnd) > 0,
+            main == Some(hwnd),
+        )
+    }
+}
+
+fn desktop_worker_parts(
+    class: &str,
+    visible: bool,
+    cloaked: bool,
+    same_process: bool,
+    def_view: bool,
+) -> bool {
+    class == "WorkerW" && visible && !cloaked && same_process && def_view
+}
+
+/// Whether `hwnd` is a WorkerW that actually hosts the shell's desktop view.
+/// Other applications' WorkerW windows and empty wallpaper WorkerWs do not
+/// belong to the desktop layer.
+fn desktop_worker(hwnd: HWND, class: &str, shell_pid: u32) -> bool {
+    if shell_pid == 0 || class != "WorkerW" {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let def_view =
+        unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) }
+            .is_ok_and(|child| !child.0.is_null());
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    desktop_worker_parts(
+        class,
+        visible,
+        crate::activation::cloaked(hwnd),
+        pid == shell_pid,
+        def_view,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct DesktopState {
+    /// No visible ordinary window sits above the desktop layer.
+    shown: bool,
+    /// The monitor sits above the desktop layer.
+    above: bool,
+    /// The monitor sits directly above the desktop layer with no ordinary
+    /// window between.
+    clear: bool,
+    /// First window above the desktop layer other than the monitor itself.
+    predecessor: Option<HWND>,
+}
+
+/// Reads the desktop layer and the monitor's relation to it in one upward pass
+/// from `progman`. A confirmed desktop WorkerW above `progman` becomes the
+/// anchor; otherwise `progman` is kept. Returns `None` when the order cannot be
+/// read and must be left alone.
+fn desktop_state(hwnd: HWND, progman: HWND, main: Option<HWND>) -> Option<DesktopState> {
+    if !unsafe { IsWindow(Some(progman)).as_bool() } {
+        return None;
+    }
+    let mut shell_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(progman, Some(&mut shell_pid));
+    }
+    let mut state = DesktopState {
+        shown: true,
+        above: false,
+        clear: false,
+        predecessor: None,
+    };
+    let mut ordinary_since_anchor = false;
+    let mut cursor = unsafe { GetWindow(progman, GW_HWNDPREV) }.ok();
+    let mut guard = 0;
+    while let Some(window) = cursor {
+        if guard >= 4096 {
+            return None;
+        }
+        guard += 1;
+        let class = class_name(window);
+        if desktop_worker(window, &class, shell_pid) {
+            state = DesktopState {
+                shown: true,
+                above: false,
+                clear: false,
+                predecessor: None,
+            };
+            ordinary_since_anchor = false;
+        } else {
+            if ordinary_window(window, main, &class) {
+                state.shown = false;
+                ordinary_since_anchor = true;
+            }
+            if window == hwnd {
+                state.above = true;
+                state.clear = !ordinary_since_anchor;
+            } else if state.predecessor.is_none() {
+                state.predecessor = Some(window);
+            }
+        }
+        cursor = unsafe { GetWindow(window, GW_HWNDPREV) }.ok();
+    }
+    Some(state)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Keep,
+    Raise,
+    AboveDesktop,
+}
+
+/// The z-order change needed in ordinary mode: keep the monitor above the
+/// raised desktop while the desktop shows, otherwise just above the desktop
+/// so ordinary windows cover it. Only changes the order when it is wrong.
+fn placement(desktop_shown: bool, above_desktop: bool, clear_below: bool) -> Placement {
+    if desktop_shown {
+        if above_desktop {
+            Placement::Keep
+        } else {
+            Placement::Raise
+        }
+    } else if clear_below {
+        Placement::Keep
+    } else {
+        Placement::AboveDesktop
+    }
+}
+
+fn is_order_event(event: u32) -> bool {
+    matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
+    )
+}
+
+fn request_reorder(hwnd: HWND) {
+    let arm = REORDER_TIMERS.lock().unwrap().event(hwnd.0 as isize);
+    if arm {
+        unsafe {
+            for (id, delay) in ORDER_TIMERS {
+                let _ = SetTimer(Some(hwnd), id, delay, None);
+            }
+        }
+    }
+}
+
+fn clear_order_timers(hwnd: HWND, kill: bool) {
+    let mine = REORDER_TIMERS.lock().unwrap().clear(hwnd.0 as isize);
+    if mine && kill && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        unsafe {
+            for id in ORDER_ALL_TIMERS {
+                let _ = KillTimer(Some(hwnd), id);
+            }
+        }
+    }
+}
+
+fn reorder_timer(hwnd: HWND, id: usize) {
+    let step = REORDER_TIMERS.lock().unwrap().timer(hwnd.0 as isize, id);
+    match step {
+        TimerStep::Ignore => {}
+        TimerStep::Settle => {
+            settle_order(hwnd);
+        }
+        TimerStep::SettleAndTail => {
+            settle_order(hwnd);
+            let started = unsafe { SetTimer(Some(hwnd), ORDER_TAIL_TIMER, ORDER_TAIL_DELAY, None) };
+            if started == 0 {
+                REORDER_TIMERS.lock().unwrap().tail_failed(hwnd.0 as isize);
+            }
+        }
+        TimerStep::SettleAndStop => {
+            settle_order(hwnd);
+        }
+    }
+}
+
+fn set_order(hwnd: HWND, after: HWND) -> bool {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+        .is_ok()
+    }
+}
+
+/// Puts `hwnd` in its desktop-following place against the desktop layer:
+/// owned by `progman` and above the layer while the desktop shows, or directly
+/// above it below ordinary windows. Returns whether the order now holds.
+fn place_in_desktop_order(hwnd: HWND, progman: HWND, main: Option<HWND>) -> bool {
+    if !attach_desktop_owner(hwnd, progman) {
+        return false;
+    }
+    let Some(state) = desktop_state(hwnd, progman, main) else {
+        return false;
+    };
+    match placement(state.shown, state.above, state.clear) {
+        Placement::Keep => true,
+        Placement::Raise => set_order(hwnd, HWND_TOP),
+        Placement::AboveDesktop => set_order(hwnd, state.predecessor.unwrap_or(HWND_TOP)),
+    }
+}
+
+/// Re-checks the monitor's place among ordinary windows. Returns false when
+/// the foreground hook or Progman is unavailable (ordinary behavior stays).
+fn settle_order(hwnd: HWND) -> bool {
+    let Some(order) = *ORDER.lock().unwrap() else {
+        return false;
+    };
+    if order.hwnd != hwnd.0 as isize
+        || order.test
+        || order.topmost
+        || !unsafe { IsWindowVisible(hwnd).as_bool() }
+        || !super::foreground::hook_installed()
+    {
+        return false;
+    }
+    let Some(progman) = progman() else {
+        return false;
+    };
+    place_in_desktop_order(hwnd, progman, main_window())
+}
+
+fn follow_desktop(hwnd: HWND) {
+    if super::foreground::hook_installed() && !settle_order(hwnd) {
+        request_reorder(hwnd);
+    }
+}
+
+/// Foreground or minimize transitions, including events from Argus's main
+/// window, ask for bounded coalesced rechecks while the monitor follows the
+/// desktop.
+pub(super) fn window_event(event: u32) {
+    if !is_order_event(event) {
+        return;
+    }
+    let Some(order) = *ORDER.lock().unwrap() else {
+        return;
+    };
+    if order.test || order.topmost || !super::foreground::hook_installed() {
+        return;
+    }
+    let hwnd = HWND(order.hwnd as *mut core::ffi::c_void);
+    if unsafe { IsWindow(Some(hwnd)).as_bool() } && unsafe { IsWindowVisible(hwnd).as_bool() } {
+        request_reorder(hwnd);
+    }
+}
+
+/// Explorer recreated the shell: associate with its new Progman, if the
+/// monitor window was not destroyed along with the old owner.
+fn explorer_recreated(hwnd: HWND) {
+    let Some(order) = *ORDER.lock().unwrap() else {
+        return;
+    };
+    if order.hwnd != hwnd.0 as isize || order.test {
+        return;
+    }
+    if order.topmost {
+        detach_desktop_owner(hwnd);
+        return;
+    }
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return;
+    }
+    detach_desktop_owner(hwnd);
+    follow_desktop(hwnd);
+}
+
+/// Stops following the desktop when the monitor is closed, before GPUI
+/// destroys its native window.
+pub(crate) fn forget(window: super::WindowHandle) {
+    let hwnd = window.0;
+    let mine = stop_ordering(hwnd);
+    if mine {
+        clear_order_timers(hwnd, true);
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            detach_desktop_owner(hwnd);
+        }
+    }
+}
+
+fn stop_ordering(hwnd: HWND) -> bool {
+    let mut order = ORDER.lock().unwrap();
+    if order.is_some_and(|order| order.hwnd == hwnd.0 as isize) {
+        *order = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Handles the pointer, rounded corners and activation of the monitor's window before GPUI.
 pub(crate) fn install(
     window: &gpui_kit::gpui::Window,
@@ -87,6 +600,15 @@ pub(crate) fn install(
     let (wake, changes) = smol::channel::bounded(1);
     *DISPLAY_CHANGES.lock().unwrap() = Some((hwnd.0 as isize, wake));
     APPLIED_ALPHA.store(0, Ordering::Relaxed);
+    *ORDER.lock().unwrap() = Some(Order {
+        hwnd: hwnd.0 as isize,
+        topmost: false,
+        test: is_test(),
+    });
+    let taskbar_created = super::taskbar_created_message();
+    if taskbar_created != 0 {
+        let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None) };
+    }
     super::round_corners(hwnd);
     unsafe {
         let _ = SetWindowSubclass(hwnd, Some(procedure), 0x44_534B, 0);
@@ -107,7 +629,18 @@ unsafe extern "system" fn procedure(
     if super::ignores_pointer(message) {
         return super::ignored_pointer(message);
     }
+    if message != 0 && message == super::taskbar_created_message() {
+        explorer_recreated(hwnd);
+        return unsafe { DefSubclassProc(hwnd, message, w, l) };
+    }
     match message {
+        WM_TIMER if ORDER_ALL_TIMERS.contains(&w.0) => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), w.0);
+            }
+            reorder_timer(hwnd, w.0);
+            return LRESULT(0);
+        }
         // Clicks leave the active window active.
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
@@ -228,6 +761,13 @@ unsafe extern "system" fn procedure(
             *CLICKED.lock().unwrap() = None;
             hover::destroyed(hwnd);
             APPLIED_ALPHA.store(0, Ordering::Relaxed);
+            let open = stop_ordering(hwnd);
+            clear_order_timers(hwnd, false);
+            if open {
+                emit(crate::native_runtime::DesktopMonitorEvent::Gone(
+                    hwnd.0 as isize,
+                ));
+            }
             let result = unsafe { DefSubclassProc(hwnd, message, w, l) };
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(procedure), 0x44_534B);
@@ -550,6 +1090,23 @@ pub(crate) fn show(
 ) {
     let hwnd = window.0;
     LOCKED.store(monitor.locked, Ordering::Relaxed);
+    let test = is_test();
+    let requested_topmost = !test && monitor.topmost;
+    // Promoting an owned window to topmost would drag Progman with it; only
+    // promote after the owner is confirmed detached.
+    let topmost = requested_topmost && detach_desktop_owner(hwnd);
+    if test || topmost {
+        clear_order_timers(hwnd, true);
+    }
+    if let Some(order) = ORDER
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|order| order.hwnd == hwnd.0 as isize)
+    {
+        order.topmost = topmost;
+        order.test = test;
+    }
     let alpha = (f32::from(monitor.opacity.clamp(10, 100)) * 2.55).round() as u8;
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -585,9 +1142,8 @@ pub(crate) fn show(
         let target_w = width + (frame.right - frame.left) - client.right;
         let target_h = height + (frame.bottom - frame.top) - client.bottom;
         // A test instance's monitor stays beneath the desktop's windows.
-        let test = std::env::args().any(|arg| arg == "--test");
         let z_same = !test
-            && ((wanted & (WS_EX_TOPMOST.0 as isize)) != 0) == monitor.topmost
+            && ((wanted & (WS_EX_TOPMOST.0 as isize)) != 0) == topmost
             && IsWindowVisible(hwnd).as_bool();
         if !style_changed
             && z_same
@@ -596,9 +1152,12 @@ pub(crate) fn show(
             && (frame.right - frame.left) == target_w
             && (frame.bottom - frame.top) == target_h
         {
+            if !test && !topmost {
+                follow_desktop(hwnd);
+            }
             return;
         }
-        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
         if style_changed {
             flags |= SWP_FRAMECHANGED;
         }
@@ -606,7 +1165,7 @@ pub(crate) fn show(
             hwnd,
             Some(if test {
                 HWND_BOTTOM
-            } else if monitor.topmost {
+            } else if topmost {
                 HWND_TOPMOST
             } else {
                 HWND_NOTOPMOST
@@ -617,6 +1176,9 @@ pub(crate) fn show(
             target_h,
             flags,
         );
+    }
+    if !test && !topmost {
+        follow_desktop(hwnd);
     }
 }
 
@@ -633,8 +1195,20 @@ pub(crate) fn visible(window: super::WindowHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_display_change, client_size, inside, kept};
+    use super::{
+        ORDER_TAIL_TIMER, ORDER_TIMERS, Placement, ReorderTimers, TimerPhase, TimerStep,
+        after_display_change, client_size, desktop_owner_of, desktop_state, desktop_worker_parts,
+        detach_desktop_owner, inside, is_order_event, kept, ordinary_parts, owner_window,
+        place_in_desktop_order, placement,
+    };
     use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GW_OWNER,
+        GetForegroundWindow, HWND_BOTTOM, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_MOUSEMOVE,
+        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    use windows::core::w;
 
     const WORK: RECT = RECT {
         left: 0,
@@ -720,6 +1294,317 @@ mod tests {
             bottom: 984,
         };
         assert_eq!(inside(-100, 20, 264, 300, left), (-264, 20));
+    }
+
+    #[test]
+    fn only_ordinary_windows_cover_the_desktop() {
+        assert!(ordinary_parts(
+            true,
+            false,
+            0,
+            "Zed::Window",
+            WS_CAPTION.0,
+            false,
+            false
+        ));
+        assert!(!ordinary_parts(
+            true,
+            false,
+            WS_EX_TOPMOST.0,
+            "Zed::Window",
+            WS_CAPTION.0,
+            true,
+            false
+        ));
+        assert!(!ordinary_parts(
+            true,
+            false,
+            WS_EX_TOOLWINDOW.0,
+            "Zed::Window",
+            WS_CAPTION.0,
+            true,
+            false
+        ));
+        assert!(!ordinary_parts(
+            false,
+            false,
+            0,
+            "Zed::Window",
+            WS_CAPTION.0,
+            true,
+            false
+        ));
+        assert!(!ordinary_parts(
+            true,
+            true,
+            0,
+            "Zed::Window",
+            WS_CAPTION.0,
+            true,
+            false
+        ));
+        assert!(!ordinary_parts(
+            true,
+            false,
+            0,
+            "Shell_TrayWnd",
+            WS_CAPTION.0,
+            true,
+            false
+        ));
+        assert!(!ordinary_parts(
+            true,
+            false,
+            0,
+            "Zed::Window",
+            0,
+            false,
+            false
+        ));
+        assert!(ordinary_parts(
+            true,
+            false,
+            0,
+            "Zed::Window",
+            0,
+            true,
+            false
+        ));
+        assert!(ordinary_parts(
+            true,
+            false,
+            0,
+            "Zed::Window",
+            0,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn only_shell_desktop_workers_belong_to_the_desktop_layer() {
+        assert!(desktop_worker_parts("WorkerW", true, false, true, true));
+        // Another process's WorkerW and an empty wallpaper WorkerW are not the desktop layer.
+        assert!(!desktop_worker_parts("WorkerW", true, false, false, true));
+        assert!(!desktop_worker_parts("WorkerW", true, false, true, false));
+        assert!(!desktop_worker_parts("WorkerW", false, false, true, true));
+        assert!(!desktop_worker_parts("WorkerW", true, true, true, true));
+        assert!(!desktop_worker_parts("Other", true, false, true, true));
+    }
+
+    #[test]
+    fn z_order_changes_only_when_the_monitor_is_in_the_wrong_group() {
+        assert_eq!(placement(true, true, false), Placement::Keep);
+        assert_eq!(placement(true, false, false), Placement::Raise);
+        assert_eq!(placement(false, false, true), Placement::Keep);
+        assert_eq!(placement(false, false, false), Placement::AboveDesktop);
+    }
+
+    #[test]
+    fn foreground_and_minimize_transitions_request_rechecks() {
+        for event in [
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+        ] {
+            assert!(is_order_event(event));
+        }
+        assert!(!is_order_event(WM_MOUSEMOVE));
+        assert!(!is_order_event(0));
+    }
+
+    #[test]
+    fn reorder_timers_are_bounded_and_stop_under_continuous_events() {
+        let mut timers = ReorderTimers::new();
+        assert!(timers.event(7));
+        for _ in 0..64 {
+            assert!(!timers.event(7), "later events must not reset timers");
+        }
+        assert_eq!(timers.timer(7, ORDER_TIMERS[0].0), TimerStep::Settle);
+        assert_eq!(timers.timer(7, ORDER_TIMERS[1].0), TimerStep::Settle);
+        assert_eq!(timers.timer(7, ORDER_TIMERS[2].0), TimerStep::SettleAndTail);
+        assert_eq!(timers.phase, TimerPhase::Tail);
+        // Events during the trailing recheck cannot arm another batch.
+        assert!(!timers.event(7));
+        assert_eq!(timers.phase, TimerPhase::Tail);
+        assert_eq!(timers.timer(7, ORDER_TAIL_TIMER), TimerStep::SettleAndStop);
+        assert_eq!(timers.phase, TimerPhase::Idle);
+        assert_eq!(timers.timer(7, ORDER_TAIL_TIMER), TimerStep::Ignore);
+        // A quiet batch has no trailing recheck.
+        assert!(timers.event(7));
+        assert!(timers.timer(7, ORDER_TIMERS[0].0) == TimerStep::Settle);
+        assert!(timers.timer(7, ORDER_TIMERS[1].0) == TimerStep::Settle);
+        assert_eq!(timers.timer(7, ORDER_TIMERS[2].0), TimerStep::SettleAndStop);
+        assert_eq!(timers.phase, TimerPhase::Idle);
+        // A closed or topmost monitor drops its batch.
+        assert!(timers.event(8));
+        assert!(timers.clear(8));
+        assert_eq!(timers.phase, TimerPhase::Idle);
+        assert!(!timers.clear(8));
+    }
+
+    #[test]
+    #[ignore = "creates windows on an inactive desktop"]
+    fn desktop_order_uses_owner_and_real_z_order_without_activation() {
+        use crate::activation::pressure_tests::{is_above, on_desktop, window_of_class};
+
+        on_desktop(|_| {
+            let progman = window_of_class(w!("Progman"), WINDOW_EX_STYLE(0), HWND_BOTTOM);
+            let ordinary =
+                window_of_class(w!("ArgusDeskOrderOrdinary"), WINDOW_EX_STYLE(0), HWND_TOP);
+            let second = window_of_class(w!("ArgusDeskOrderSecond"), WINDOW_EX_STYLE(0), HWND_TOP);
+            let monitor = window_of_class(
+                w!("ArgusDeskOrderMonitor"),
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                HWND_TOP,
+            );
+            let foreground = unsafe { GetForegroundWindow() };
+            assert!(place_in_desktop_order(monitor.0, progman.0, None));
+            assert_eq!(desktop_owner_of(monitor.0), progman.0.0 as isize);
+            assert_eq!(owner_window(monitor.0), Some(progman.0));
+            assert_eq!(
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindow(monitor.0, GW_OWNER) }
+                    .ok(),
+                Some(progman.0)
+            );
+            assert!(is_above(second.0, monitor.0));
+            assert!(is_above(ordinary.0, monitor.0));
+            assert!(is_above(monitor.0, progman.0));
+            assert!(desktop_state(monitor.0, progman.0, None).unwrap().clear);
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+
+            assert!(detach_desktop_owner(monitor.0));
+            assert_eq!(desktop_owner_of(monitor.0), 0);
+            assert_eq!(owner_window(monitor.0), None);
+
+            // Simulated exposed desktop: no ordinary window above Progman;
+            // the monitor belongs directly above it and still never activates.
+            unsafe {
+                let _ = ShowWindow(ordinary.0, SW_HIDE);
+                let _ = ShowWindow(second.0, SW_HIDE);
+                let _ = SetWindowPos(
+                    monitor.0,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            assert!(place_in_desktop_order(monitor.0, progman.0, None));
+            assert_eq!(owner_window(monitor.0), Some(progman.0));
+            assert!(is_above(monitor.0, progman.0));
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+
+            // Ordinary windows restored above it cover the monitor again.
+            unsafe {
+                let _ = ShowWindow(ordinary.0, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    ordinary.0,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            assert!(place_in_desktop_order(monitor.0, progman.0, None));
+            assert!(is_above(ordinary.0, monitor.0));
+            assert!(is_above(monitor.0, progman.0));
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        });
+    }
+
+    #[test]
+    #[ignore = "creates windows on an inactive desktop"]
+    fn desktop_layer_workerw_above_progman_is_followed_without_changing_owner_or_foreground() {
+        use crate::activation::pressure_tests::{
+            child_of_class, is_above, on_desktop, window_of_class,
+        };
+
+        on_desktop(|_| {
+            let progman = window_of_class(w!("Progman"), WINDOW_EX_STYLE(0), HWND_BOTTOM);
+            let worker = window_of_class(w!("WorkerW"), WINDOW_EX_STYLE(0), HWND_BOTTOM);
+            let _def_view = child_of_class(w!("SHELLDLL_DefView"), worker.0);
+            let empty_worker = window_of_class(w!("WorkerW"), WINDOW_EX_STYLE(0), HWND_BOTTOM);
+            let ordinary =
+                window_of_class(w!("ArgusDeskLayerOrdinary"), WINDOW_EX_STYLE(0), HWND_TOP);
+            let monitor = window_of_class(
+                w!("ArgusDeskLayerMonitor"),
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                HWND_TOP,
+            );
+            let foreground = unsafe { GetForegroundWindow() };
+            let move_to = |hwnd, after| unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            };
+            let owner_is_progman = || {
+                desktop_owner_of(monitor.0) == progman.0.0 as isize
+                    && owner_window(monitor.0) == Some(progman.0)
+            };
+
+            // WorkerW > monitor > Progman: the previous Progman-only check
+            // treated this as already above the desktop and kept the monitor
+            // hidden behind the desktop WorkerW.
+            unsafe {
+                let _ = ShowWindow(ordinary.0, SW_HIDE);
+                let _ = ShowWindow(empty_worker.0, SW_HIDE);
+            }
+            move_to(progman.0, HWND_BOTTOM);
+            move_to(monitor.0, HWND_TOP);
+            move_to(worker.0, HWND_TOP);
+            assert!(is_above(worker.0, monitor.0));
+            assert!(is_above(monitor.0, progman.0));
+            assert!(place_in_desktop_order(monitor.0, progman.0, None));
+            assert!(is_above(monitor.0, worker.0));
+            assert!(is_above(worker.0, progman.0));
+            assert!(owner_is_progman());
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+
+            // A restored ordinary window covers the monitor, which returns
+            // directly above the desktop WorkerW below that ordinary window.
+            unsafe {
+                let _ = ShowWindow(ordinary.0, SW_SHOWNOACTIVATE);
+            }
+            move_to(worker.0, HWND_TOP);
+            move_to(ordinary.0, HWND_TOP);
+            assert!(is_above(ordinary.0, worker.0));
+            assert!(is_above(worker.0, monitor.0));
+            assert!(!desktop_state(monitor.0, progman.0, None).unwrap().shown);
+            assert!(place_in_desktop_order(monitor.0, progman.0, None));
+            assert!(is_above(ordinary.0, monitor.0));
+            assert!(is_above(monitor.0, worker.0));
+            assert!(is_above(worker.0, progman.0));
+            assert!(owner_is_progman());
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+
+            // A visible empty wallpaper WorkerW and a hidden desktop WorkerW
+            // cannot confirm a desktop host, so the anchor stays Progman.
+            unsafe {
+                let _ = ShowWindow(ordinary.0, SW_HIDE);
+                let _ = ShowWindow(worker.0, SW_HIDE);
+                let _ = ShowWindow(empty_worker.0, SW_SHOWNOACTIVATE);
+            }
+            move_to(empty_worker.0, HWND_TOP);
+            assert!(is_above(empty_worker.0, monitor.0));
+            assert!(place_in_desktop_order(monitor.0, progman.0, None));
+            // Falling back to Progman keeps the monitor where it was; treating
+            // the empty WorkerW as the layer would have raised it to the top.
+            assert!(is_above(empty_worker.0, monitor.0));
+            assert!(is_above(monitor.0, progman.0));
+            assert!(owner_is_progman());
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        });
     }
 
     #[test]

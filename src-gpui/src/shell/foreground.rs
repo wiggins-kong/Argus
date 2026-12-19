@@ -187,7 +187,10 @@ fn is_taskbar(window: HWND) -> bool {
     )
 }
 
-/// Follows the foreground window for `was_active`, from now on.
+/// Follows the foreground window for `was_active`, from now on, and gives
+/// the desktop monitor foreground/minimize transitions (own windows included)
+/// through two narrow hooks: foreground alone, and the contiguous minimize
+/// start/end range. Other system events are not delivered.
 fn watch_active_app() {
     use windows::Win32::UI::Accessibility::SetWinEventHook;
     if RUNTIME.watching_active_app.swap(true, Ordering::Relaxed) {
@@ -214,15 +217,38 @@ fn watch_active_app() {
                 .active_app_hook
                 .store(hook.0 as isize, Ordering::Relaxed);
         }
+        let minimize = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            None,
+            Some(minimize_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if !minimize.is_invalid() {
+            RUNTIME
+                .desk_minimize_hook
+                .store(minimize.0 as isize, Ordering::Relaxed);
+        }
     }
+}
+
+pub(super) fn hook_installed() -> bool {
+    RUNTIME.active_app_hook.load(Ordering::Relaxed) != 0
+        && RUNTIME.desk_minimize_hook.load(Ordering::Relaxed) != 0
 }
 
 pub(super) fn unhook_foreground() {
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, UnhookWinEvent};
-    let hook = RUNTIME.active_app_hook.swap(0, Ordering::Relaxed);
-    if hook != 0 {
-        unsafe {
-            let _ = UnhookWinEvent(HWINEVENTHOOK(hook as _));
+    for hook in [
+        RUNTIME.active_app_hook.swap(0, Ordering::Relaxed),
+        RUNTIME.desk_minimize_hook.swap(0, Ordering::Relaxed),
+    ] {
+        if hook != 0 {
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(hook as _));
+            }
         }
     }
     RUNTIME.watching_active_app.store(false, Ordering::Relaxed);
@@ -254,6 +280,21 @@ unsafe extern "system" fn active_app_changed(
         let root = unsafe { GetAncestor(window, GA_ROOT) };
         let root = if root.is_invalid() { window } else { root };
         RUNTIME.active_app.store(root.0 as isize, Ordering::Relaxed);
+    }
+    super::desk::window_event(EVENT_SYSTEM_FOREGROUND);
+}
+
+unsafe extern "system" fn minimize_changed(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    _window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if matches!(event, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND) {
+        super::desk::window_event(event);
     }
 }
 

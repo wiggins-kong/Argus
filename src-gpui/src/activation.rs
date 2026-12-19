@@ -4,7 +4,7 @@
 //! stays until it is turned off.
 use std::cell::Cell;
 #[cfg(test)]
-mod pressure_tests;
+pub(crate) mod pressure_tests;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},

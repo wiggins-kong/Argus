@@ -52,7 +52,7 @@ impl Desktop {
     }
 }
 
-fn on_desktop(body: impl FnOnce(usize) + Send + 'static) {
+pub(crate) fn on_desktop(body: impl FnOnce(usize) + Send + 'static) {
     let desktop = Desktop::new();
     let raw = desktop.current.0 as usize;
     let (finish, stop) = mpsc::channel();
@@ -81,7 +81,7 @@ fn on_desktop(body: impl FnOnce(usize) + Send + 'static) {
     result.unwrap();
 }
 
-struct Window(HWND);
+pub(crate) struct Window(pub(crate) HWND);
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
@@ -106,7 +106,7 @@ fn register_class(class: PCWSTR) -> HMODULE {
     }
 }
 
-fn window_of_class(class: PCWSTR, ex_style: WINDOW_EX_STYLE, after: HWND) -> Window {
+pub(crate) fn window_of_class(class: PCWSTR, ex_style: WINDOW_EX_STYLE, after: HWND) -> Window {
     unsafe {
         let module = register_class(class);
         let hwnd = CreateWindowExW(
@@ -138,7 +138,7 @@ fn window_of_class(class: PCWSTR, ex_style: WINDOW_EX_STYLE, after: HWND) -> Win
     }
 }
 
-fn child_of_class(class: PCWSTR, parent: HWND) -> Window {
+pub(crate) fn child_of_class(class: PCWSTR, parent: HWND) -> Window {
     unsafe {
         let module = register_class(class);
         let hwnd = CreateWindowExW(
@@ -160,7 +160,7 @@ fn child_of_class(class: PCWSTR, parent: HWND) -> Window {
     }
 }
 
-fn is_above(upper: HWND, lower: HWND) -> bool {
+pub(crate) fn is_above(upper: HWND, lower: HWND) -> bool {
     let mut previous = unsafe { GetWindow(lower, GW_HWNDPREV) }.ok();
     while let Some(hwnd) = previous {
         if hwnd == upper {

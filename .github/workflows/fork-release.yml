@@ -1,0 +1,103 @@
+name: Fork release (x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Fourth version component (1 for the first fork release of each upstream version)
+        required: true
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'wiggins-kong/Argus' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      base: ${{ steps.version.outputs.base }}
+      upstream_commit: ${{ steps.version.outputs.upstream_commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify upstream base and fork version
+        id: version
+        env:
+          REVISION: ${{ inputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(jq -er '.version | strings' package.json)
+          if [[ ! "$base" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || ! "$REVISION" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Expected a stable upstream version and a positive fork revision.'
+            exit 1
+          fi
+          gh api "repos/Ray-lea/Argus/releases/tags/v$base" | jq -e '.draft == false and .prerelease == false'
+          git fetch --no-tags https://github.com/Ray-lea/Argus.git \
+            refs/heads/main:refs/remotes/upstream/main "refs/tags/v$base:refs/argus/upstream-release"
+          upstream_commit=$(git merge-base "$GITHUB_SHA" refs/remotes/upstream/main)
+          git merge-base --is-ancestor refs/argus/upstream-release "$upstream_commit"
+          printf 'version=%s\nbase=%s\nupstream_commit=%s\n' "$base.$REVISION" "$base" "$upstream_commit" >> "$GITHUB_OUTPUT"
+          if git show-ref --verify --quiet "refs/tags/v$base.$REVISION"; then
+            echo "::error::Tag v$base.$REVISION already exists. Choose the next revision."
+            exit 1
+          fi
+
+  package:
+    needs: verify
+    uses: ./.github/workflows/package.yml
+    with:
+      arch: x64
+
+  draft:
+    needs: [verify, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      BASE: ${{ needs.verify.outputs.base }}
+      UPSTREAM_COMMIT: ${{ needs.verify.outputs.upstream_commit }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Argus-x64-${{ github.sha }}
+          path: staged
+      - name: Verify and name the x64 packages
+        working-directory: staged
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          mv "Argus_${BASE}_x64-setup.exe" "Argus_${VERSION}_x64-setup.exe"
+          mv "Argus_${BASE}_x64.exe" "Argus_${VERSION}_x64.exe"
+      - name: Create GitHub Release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$VERSION"
+          release_tags=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$release_tags"; then
+            echo "::error::Release $tag already exists. Review it or choose the next revision."
+            exit 1
+          fi
+
+          cat > notes.md <<EOF
+          此为 wiggins-kong/Argus 的 x64 版本。发布编号为 $tag，程序内部版本仍为 $BASE。
+
+          - [上游正式版 v$BASE](https://github.com/Ray-lea/Argus/releases/tag/v$BASE) · [本次同步的上游提交](https://github.com/Ray-lea/Argus/commit/$UPSTREAM_COMMIT)
+          - [fork 的改动说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md)
+          - 下载：\`-setup.exe\` 为安装版，另一个 \`.exe\` 为免安装版。请在此页面手动下载 fork 的后续版本。
+          EOF
+          gh release create "$tag" --draft --target "$GITHUB_SHA" \
+            --title "Argus $tag" --notes-file notes.md \
+            "staged/Argus_${VERSION}_x64-setup.exe" "staged/Argus_${VERSION}_x64.exe"

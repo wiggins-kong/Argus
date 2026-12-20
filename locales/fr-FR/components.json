@@ -466,6 +466,10 @@
       "fromTop": "Depuis le bord supérieur",
       "hint": "Faites glisser le moniteur pour le déplacer ; il s’aimante au bord et au point le plus éloigné qui affiche toutes les valeurs. Un clic ailleurs termine aussi.",
       "done": "Terminé"
+    },
+    "reserve": {
+      "title": "Réserver de l’espace",
+      "desc": "Désactivé par défaut. Fonctionne uniquement sur la barre des tâches native horizontale de l’écran principal sous Windows 11 : lorsque les boutons sont surchargés et que les mesures ne tiennent pas, ajoute temporairement des icônes d’espace réservé transparentes dans la zone de notification pour libérer un petit espace et modifier sa disposition. À la désactivation, à la fermeture du moniteur de barre des tâches ou à la fermeture d’Argus, les icônes sont supprimées et les réglages écrits sont restaurés ; après un arrêt anormal, le lancement suivant les récupère. Windows 10, les autres écrans et les barres verticales ne réservent pas d’espace ; les mesures restent omises ou affichées sous la forme « +N »."
     }
   },
   "planned": {

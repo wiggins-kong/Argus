@@ -387,4 +387,4 @@
 | `tray` | 浮层状态（`adjust`/`cut`/`detail`）、滑移位置（`gliding`/`rect`）与工作区滚动 |
 | `history.pickerState` | 自定义范围对话框状态：`range`、`column`、`picking` 与 `overview` |
 
-`monitors.taskbarReach` 按 100% 缩放像素报告监控位置，首次读取会触发监控此后 5 秒内计算，经一次刷新后为当前值。`monitors.taskbarLit` 报告物理像素高亮区；名称框输入在 `formValues` 中为 `taskbarName`，恢复默认锚点为 `taskbarName-reset`。
+`monitors.taskbarReach` 按 100% 缩放像素报告监控位置，首次读取会触发监控此后 5 秒内计算，经一次刷新后为当前值。`monitors.taskbarLit` 报告物理像素高亮区；`monitors.taskbarReserveSpace` 为组件页的**预留空间**开关。名称框输入在 `formValues` 中为 `taskbarName`，恢复默认锚点为 `taskbarName-reset`。

@@ -87,6 +87,12 @@ struct Ask {
     requested: u64,
     /// Search for the elements now rather than read those found.
     fresh: bool,
+    /// Search the elements on the next scheduled read rather than waking
+    /// the reader thread for an immediate retry.
+    paced: bool,
+    /// Wake the monitor immediately when this requested query publishes a
+    /// sample, even if its coordinates match the previously cached one.
+    notify: bool,
     quit: bool,
 }
 
@@ -213,6 +219,8 @@ impl Reader {
                 message,
                 requested: ask.requested,
                 fresh: ask.fresh || ask.content != content,
+                paced: ask.paced,
+                notify: ask.notify || ask.content != content,
                 quit: false,
             };
             if *ask != next {
@@ -245,14 +253,29 @@ impl Reader {
         }
     }
 
-    /// Searches the taskbar again now: the shell's settings changed, and
-    /// with them maybe which parts show. Returns the request ticket the
-    /// next full enumeration will cover.
+    /// Searches the taskbar again now: the shell's settings changed, or a
+    /// placeholder mutation needs a fresh enumeration. Returns the request
+    /// ticket the next full enumeration will cover.
     pub(super) fn refresh(&self) -> u64 {
         let mut ask = self.inner.ask.lock().unwrap();
         ask.requested = ask.requested.wrapping_add(1).max(1);
         ask.fresh = true;
+        ask.paced = false;
+        ask.notify = true;
         self.inner.asked.notify_all();
+        ask.requested
+    }
+
+    /// Requests a full search on the next scheduled poll without waking the
+    /// UIA thread early. Retries for an unstable or oscillating sample use
+    /// this paced path so immediate result notifications cannot multiply
+    /// Explorer queries; the returned ticket still requires a genuinely new
+    /// published sample covering it.
+    pub(super) fn refresh_paced(&self) -> u64 {
+        let mut ask = self.inner.ask.lock().unwrap();
+        ask.requested = ask.requested.wrapping_add(1).max(1);
+        ask.paced = true;
+        ask.notify = true;
         ask.requested
     }
 }
@@ -286,6 +309,7 @@ struct Request {
     message: u32,
     search: bool,
     ticket: u64,
+    notify: bool,
 }
 
 /// Takes the pending request for a query; requests arriving while the query
@@ -295,11 +319,21 @@ fn capture(ask: &mut Ask) -> Request {
         content: ask.content,
         wake: ask.wake,
         message: ask.message,
-        search: ask.fresh,
+        search: ask.fresh || ask.paced,
         ticket: ask.requested,
+        notify: ask.notify,
     };
     ask.fresh = false;
+    ask.paced = false;
+    ask.notify = false;
     request
+}
+
+/// Whether a published query wakes the monitor: changed samples always do,
+/// while a specifically requested refresh wakes even when coordinates are
+/// unchanged so the Worker can schedule on the new covering sample at once.
+fn wakes(changed: bool, request: &Request, has_reading: bool) -> bool {
+    changed || (request.notify && has_reading)
 }
 
 /// Publishes the result of one captured query under its own ticket and
@@ -312,14 +346,15 @@ fn publish(inner: &Inner, request: Request, reading: Option<Reading>, at: Instan
         at,
         ticket: request.ticket,
     });
-    let changed = {
+    let (changed, notify) = {
         let mut read = inner.read.lock().unwrap();
         let changed = read.as_ref().map(|stored| (&stored.parts, &stored.tray))
             != next.as_ref().map(|stored| (&stored.parts, &stored.tray));
+        let notify = wakes(changed, &request, next.is_some());
         *read = next;
-        changed
+        (changed, notify)
     };
-    if changed && request.wake != 0 {
+    if notify && request.wake != 0 {
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(request.wake as _)),
@@ -356,11 +391,7 @@ fn run(inner: &Inner) {
         let at = Instant::now();
         publish(inner, request, reading, at);
         ask = inner.ask.lock().unwrap();
-        if !ask.quit
-            && !ask.fresh
-            && ask.content == request.content
-            && ask.requested == request.ticket
-        {
+        if !ask.quit && !ask.fresh && ask.content == request.content {
             ask = inner.asked.wait_timeout(ask, EVERY).unwrap().0;
         }
     }
@@ -998,7 +1029,7 @@ mod tests {
         FRAME_ID, Inner, Parts, Reading, Request, SeparateChildRole, Stored, TRAY_IDS, TRAY_PREFIX,
         TrayItem, TrayKind, TrayLeaf, TrayRead, TrayTree, cached, capture, classify_tray,
         guid_from_text, inside_rect, publish, separate_child_role, split_group, tray_detail_from,
-        tray_span_items,
+        tray_span_items, wakes,
     };
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::RECT;
@@ -1296,6 +1327,53 @@ mod tests {
     }
 
     #[test]
+    fn a_new_requested_sample_wakes_even_when_its_coordinates_are_unchanged() {
+        let request = |notify| Request {
+            content: 7,
+            wake: 1,
+            message: 2,
+            search: true,
+            ticket: 3,
+            notify,
+        };
+        assert!(wakes(true, &request(false), true));
+        assert!(wakes(true, &request(false), false));
+        assert!(!wakes(false, &request(false), true));
+        // A directed refresh wakes on a new sample, not on a failed query.
+        assert!(wakes(false, &request(true), true));
+        assert!(!wakes(false, &request(true), false));
+        // capture consumes the notification so routine polls stay quiet.
+        let reader = super::Reader::default();
+        let inner = reader.inner.clone();
+        {
+            let mut ask = inner.ask.lock().unwrap();
+            ask.content = 7;
+        }
+        let _ = reader.refresh();
+        let mut ask = inner.ask.lock().unwrap();
+        assert!(capture(&mut ask).notify);
+        assert!(!capture(&mut ask).notify);
+    }
+
+    #[test]
+    fn a_paced_request_still_searches_on_the_next_scheduled_sample_only() {
+        let reader = super::Reader::default();
+        let inner = reader.inner.clone();
+        {
+            let mut ask = inner.ask.lock().unwrap();
+            ask.content = 7;
+        }
+        let ticket = reader.refresh_paced();
+        let mut ask = inner.ask.lock().unwrap();
+        assert_eq!(ask.requested, ticket);
+        assert!(ask.paced && ask.notify && !ask.fresh);
+        let request = capture(&mut ask);
+        assert!(request.search && request.notify);
+        assert_eq!(request.ticket, ticket);
+        assert!(!ask.paced && !ask.fresh && !ask.notify);
+    }
+
+    #[test]
     fn a_sample_pairs_coordinates_with_its_timestamp_and_ticket() {
         let inner = Inner::default();
         let at = Instant::now();
@@ -1376,6 +1454,7 @@ mod tests {
                 message: 0,
                 search: true,
                 ticket: first,
+                notify: true,
             }
         );
         drop(ask);

@@ -1907,6 +1907,19 @@ impl Desktop {
             },
             cx,
         );
+        let reserve_space = self.setting_toggle(
+            "taskbarReserve",
+            "components.taskbar.reserve.title",
+            monitor.reserve_space,
+            |reserve_space| {
+                crate::app_command::AppCommand::SetTaskbarMonitor(TaskbarMonitorPatch {
+                    reserve_space: Some(reserve_space),
+                    ..Default::default()
+                })
+            },
+            window,
+            cx,
+        );
         let mut cards = vec![
             self.setting_text(
                 "taskbarMonitor",
@@ -1996,6 +2009,13 @@ impl Desktop {
             ),
             self.taskbar_place_card(place, window, cx),
             self.setting_text(
+                "taskbarReserve",
+                "FitWidthIcon",
+                "components.taskbar.reserve.title",
+                "components.taskbar.reserve.desc",
+                vec![reserve_space],
+            ),
+            self.setting_text(
                 "taskbarDisplay",
                 "DisplayIcon",
                 "components.taskbar.display.title",
@@ -2009,6 +2029,7 @@ impl Desktop {
             "taskbarFontWeight",
             "taskbarOpacity",
             "taskbarPlace",
+            "taskbarReserve",
             "taskbarDisplay",
         ];
         cards.extend(

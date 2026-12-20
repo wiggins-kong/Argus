@@ -466,6 +466,10 @@
       "fromTop": "Da borda superior",
       "hint": "Arraste o monitor para movê-lo; ele se ajusta à borda e ao ponto mais distante que mostra todas as leituras. Clicar em outro lugar também conclui.",
       "done": "Concluir"
+    },
+    "reserve": {
+      "title": "Reservar espaço",
+      "desc": "Desativado por padrão. Só funciona na barra de tarefas nativa horizontal da tela principal no Windows 11: quando os botões da barra estão lotados e as leituras não cabem, adiciona temporariamente ícones de espaço reservado transparentes à área de notificação para liberar um pequeno espaço e alterar sua disposição. Ao desativar, fechar o monitor da barra de tarefas ou sair do Argus, os marcadores são removidos e as configurações gravadas são restauradas; após um encerramento anormal, a próxima inicialização as recupera. Windows 10, outras telas e barras verticais não reservam espaço; as leituras continuam sendo omitidas ou exibidas como “+N”."
     }
   },
   "planned": {

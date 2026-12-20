@@ -462,6 +462,10 @@
       "fromTop": "From the taskbar's top",
       "hint": "Drag the monitor to move it; it snaps to the edge and to the farthest point that shows every reading. Clicking elsewhere also finishes.",
       "done": "Done"
+    },
+    "reserve": {
+      "title": "Reserve space",
+      "desc": "Default off. Only works on the horizontal native taskbar of the primary display in Windows 11: when task buttons are crowded and readings do not fit, temporarily adds transparent placeholder icons to the notification area to free a small segment and changes the notification area layout. Turning it off, closing the taskbar monitor or exiting Argus removes the placeholders and restores settings it wrote; after an abnormal exit the next launch recovers. Windows 10, other displays and vertical taskbars do not reserve space, and readings are still omitted or shown as “+N”."
     }
   },
   "planned": {

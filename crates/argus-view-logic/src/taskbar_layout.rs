@@ -924,8 +924,36 @@ pub fn lay_out_within(
     scale: f32,
     look: Look,
     fonts: &impl Fonts,
+    reserve: Option<(&mut Reserve, Instant)>,
+    room: i32,
+) -> Layout {
+    lay_out_horizontal(groups, height, scale, look, fonts, reserve, room, 8.)
+}
+
+/// In the reserved tray room, use less empty space at the outside edges of
+/// the curves before requesting another whole notification slot.
+pub fn lay_out_reserved_within(
+    groups: &[Group],
+    height: i32,
+    scale: f32,
+    look: Look,
+    fonts: &impl Fonts,
+    reserve: Option<(&mut Reserve, Instant)>,
+    room: i32,
+) -> Layout {
+    lay_out_horizontal(groups, height, scale, look, fonts, reserve, room, 4.)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lay_out_horizontal(
+    groups: &[Group],
+    height: i32,
+    scale: f32,
+    look: Look,
+    fonts: &impl Fonts,
     mut reserve: Option<(&mut Reserve, Instant)>,
     room: i32,
+    curve_pad: f32,
 ) -> Layout {
     let low = height < (36. * scale).round() as i32;
     let style = if low { Style::Labels } else { look.style };
@@ -959,7 +987,7 @@ pub fn lay_out_within(
                 fonts,
                 reserve,
             ),
-            Style::Curves => curves(&mut layout, &mut ends, laid, scale, look, fonts),
+            Style::Curves => curves(&mut layout, &mut ends, laid, scale, look, fonts, curve_pad),
             Style::Capsules => capsules(&mut layout, &mut ends, laid, scale, look, fonts, reserve),
             Style::Figures => figures(&mut layout, &mut ends, laid, scale, look, fonts, reserve),
         };
@@ -1351,13 +1379,14 @@ fn curves(
     scale: f32,
     look: Look,
     fonts: &impl Fonts,
+    pad: f32,
 ) -> i32 {
     let px = |logical: f32| (logical * scale).round() as i32;
     let (small, body) = (px(12.), px(14.));
     let tall = px(40.).min(layout.height);
     let top = (layout.height - tall) / 2;
     let bottom = top + tall;
-    let (pad, inside, gap) = (px(8.), px(9.), px(6.));
+    let (pad, inside, gap) = (px(pad), px(9.), px(6.));
     ends.gap = gap;
     let mut x = pad;
     for (place, group) in groups.iter().enumerate() {
@@ -2551,6 +2580,35 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(again.tiles[0].paint, Paint::High);
+    }
+
+    #[test]
+    fn reserved_room_compacts_only_the_outside_of_curves() {
+        let groups = [single("CPU", "1%"), rates("1 KB/s", "2 KB/s")];
+        let curves = look(Style::Curves);
+        let ordinary = lay_out(&groups, 48, 1., curves, &Even, None);
+        let reserved = super::lay_out_reserved_within(
+            &groups,
+            48,
+            1.,
+            curves,
+            &Even,
+            None,
+            ordinary.width - 8,
+        );
+        assert!(reserved.cut.is_empty());
+        assert_eq!(reserved.width, ordinary.width - 8);
+        for (old, packed) in ordinary.tiles.iter().zip(&reserved.tiles) {
+            let [left, top, right, bottom] = old.rect;
+            assert_eq!(packed.rect, [left - 4, top, right - 4, bottom]);
+        }
+        for style in [Style::Labels, Style::Capsules, Style::Figures] {
+            let look = look(style);
+            assert!(
+                super::lay_out_reserved_within(&groups, 48, 1., look, &Even, None, 230)
+                    == lay_out_within(&groups, 48, 1., look, &Even, None, 230)
+            );
+        }
     }
 
     #[test]

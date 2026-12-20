@@ -1774,6 +1774,7 @@ impl Desktop {
             "taskbarValueColorMode": taskbar.value_color_mode,
             "colorPickerOpen": self.overlay.color_picker.is_some(),
             "taskbarOpacity": taskbar.opacity,
+            "taskbarReserveSpace": taskbar.reserve_space,
             "taskbarFormat": taskbar.format,
             // The values it was last given, in its format: a list per
             // reading.

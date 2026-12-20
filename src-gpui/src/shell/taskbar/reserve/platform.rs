@@ -2,15 +2,19 @@
 //! owned by the existing monitor control window, and crash-safe, narrowly
 //! scoped `IsPromoted` edits under Explorer's notification icon settings.
 //!
-//! The real shell path is gated behind an explicit isolated verification
-//! entry (test identity, test data root and opt-in environment); ordinary
-//! startup and the stand-in taskbar never reach it.
+//! The shell path runs for ordinary non-test launches when the user turns the
+//! setting on, and for the legacy explicit isolated verification entry (test
+//! identity, test data root, disposable machine and opt-in environment).
+//! `--test`/`--fixture` processes and test identities without that legacy
+//! entry never construct the adapter or write the shell.
 
-use super::{Edit, MAX_SLOTS, Promoted, Shell, slot_guid};
+use super::{Edit, Live, Promoted, Shell, SlotId, slot_guid};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
@@ -22,7 +26,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
-use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SAM_FLAGS,
     REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
@@ -62,22 +68,33 @@ fn verification_allowed(
         && data_root.is_some_and(|value| !value.is_empty())
 }
 
-fn verification_gate_allowed(
+fn test_identifier(identifier: &str) -> bool {
+    identifier == "dev.argus.taskmanager.test"
+        || identifier.starts_with("dev.argus.taskmanager.test.")
+}
+
+fn adapter_gate_allowed(
     identifier: &str,
     flag: Option<&OsStr>,
     data_root: Option<&OsStr>,
     disposable: bool,
     test_process: bool,
 ) -> bool {
-    !test_process && verification_allowed(identifier, flag, data_root, disposable)
+    !test_process
+        && (!test_identifier(identifier)
+            || verification_allowed(identifier, flag, data_root, disposable))
 }
 
-fn verification_gate(identifier: &str) -> Option<PathBuf> {
+fn is_test_process() -> bool {
+    std::env::args().any(|arg| arg == "--test" || arg == "--fixture")
+}
+
+fn record_dir(identifier: &str) -> Option<PathBuf> {
     let flag = std::env::var_os("ARGUS_TEST_TRAY_RESERVE");
     let data_root = std::env::var_os("ARGUS_TEST_DATA_ROOT");
     let disposable = std::env::var_os("ARGUS_DISPOSABLE_MACHINE").is_some_and(|value| value == "1");
-    let test_process = std::env::args().any(|arg| arg == "--test");
-    if !verification_gate_allowed(
+    let test_process = is_test_process();
+    if !adapter_gate_allowed(
         identifier,
         flag.as_deref(),
         data_root.as_deref(),
@@ -92,44 +109,57 @@ fn verification_gate(identifier: &str) -> Option<PathBuf> {
         .map(|root| root.join("taskbar-reserve"))
 }
 
-/// The explicit isolated verification entry: a test identity, a test data
-/// root, a disposable machine and deliberate opt-in; ordinary startup never
-/// constructs the adapter.
-pub(super) fn adapter(identifier: &str, control: HWND) -> Option<Win32Shell> {
-    let record_dir = verification_gate(identifier)?;
+/// Ordinary non-test launches may use the adapter when the user turns the
+/// setting on; test identities still need the legacy explicit verification
+/// opt-in, and `--test`/`--fixture` processes never construct it.
+pub(super) fn adapter(identifier: &str, control: HWND, live: Live) -> Option<Win32Shell> {
+    let record_dir = record_dir(identifier)?;
     let executable = std::env::current_exe().ok()?;
     if control.0.is_null() {
         return None;
     }
-    let lock = acquire_user_lock()?;
+    let lock = acquire_user_lock();
     Some(Win32Shell::new(
         identifier.to_owned(),
         executable,
         control,
         record_dir,
         lock,
+        live,
     ))
 }
 
-/// Explicit cleanup entry under the same hard gates: restores durable records
-/// left by an earlier abnormal exit even when the monitor is off.
+/// Cleanup and recovery use the same gate as the adapter, so an ordinary
+/// launch restores confirmed leftover records even before any monitor starts.
 pub(super) fn cleanup_allowed(identifier: &str) -> bool {
-    verification_gate(identifier).is_some()
+    record_dir(identifier).is_some()
 }
 
 pub(super) fn cleanup(identifier: &str) -> bool {
-    let Some(record_dir) = verification_gate(identifier) else {
+    let Some(record_dir) = record_dir(identifier) else {
         return false;
     };
     let Ok(executable) = std::env::current_exe() else {
         return false;
     };
-    let Some(lock) = acquire_user_lock() else {
-        return false;
+    // A just-closed monitor or recovery thread may hold the user lock for a
+    // moment; wait boundedly in this background cleanup instead of dropping it.
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    let lock = loop {
+        if let Some(lock) = acquire_user_lock() {
+            break lock;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
     let store = Store::new(identifier.to_owned(), executable, record_dir);
     let recovered = store.recover().is_ok();
     drop(lock);
+    if !recovered {
+        argus_core::diagnostics::warn("taskbar reserve recovery", "failed; records kept");
+    }
     recovered
 }
 
@@ -222,21 +252,25 @@ fn acquire_user_lock() -> Option<SessionLock> {
 struct Record {
     version: u8,
     identifier: String,
-    slot: u8,
+    slot: SlotId,
     guid: String,
     executable: String,
     before: Option<u32>,
     wrote: u32,
+    /// Only a confirmed record is proof this process wrote `IsPromoted`;
+    /// a planned record left by a crash must not revert a same-value write.
+    #[serde(default)]
+    confirmed: bool,
 }
 
-fn record_path(dir: &Path, slot: u8) -> PathBuf {
+fn record_path(dir: &Path, slot: SlotId) -> PathBuf {
     dir.join(format!("slot-{slot}.json"))
 }
 
-fn save_record(dir: &Path, record: &Record) -> Result<(), ()> {
+fn store_record(dir: &Path, record: &Record, replace: bool) -> Result<(), ()> {
     std::fs::create_dir_all(dir).map_err(|_| ())?;
     let path = record_path(dir, record.slot);
-    if path.exists() {
+    if !replace && path.exists() {
         return Err(());
     }
     let bytes = serde_json::to_vec(record).map_err(|_| ())?;
@@ -249,11 +283,16 @@ fn save_record(dir: &Path, record: &Record) -> Result<(), ()> {
     }
     let temp_wide = wide(&temp.to_string_lossy());
     let path_wide = wide(&path.to_string_lossy());
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
     let moved = unsafe {
         MoveFileExW(
             PCWSTR(temp_wide.as_ptr()),
             PCWSTR(path_wide.as_ptr()),
-            MOVEFILE_WRITE_THROUGH,
+            flags,
         )
     };
     if moved.is_err() {
@@ -263,7 +302,19 @@ fn save_record(dir: &Path, record: &Record) -> Result<(), ()> {
     Ok(())
 }
 
-fn clear_record(dir: &Path, slot: u8) -> Result<(), ()> {
+fn save_record(dir: &Path, record: &Record) -> Result<(), ()> {
+    store_record(dir, record, false)
+}
+
+fn confirm_record(dir: &Path, record: &Record) -> Result<(), ()> {
+    #[cfg(test)]
+    if FAIL_CONFIRM.with(|fail| fail.replace(false)) {
+        return Err(());
+    }
+    store_record(dir, record, true)
+}
+
+fn clear_record(dir: &Path, slot: SlotId) -> Result<(), ()> {
     match std::fs::remove_file(record_path(dir, slot)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -401,6 +452,8 @@ impl Drop for Key {
 #[cfg(test)]
 thread_local! {
     static FAIL_OPEN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static FAIL_CONFIRM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_ROLLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn open_key(path: &str, access: REG_SAM_FLAGS) -> Result<Key, WIN32_ERROR> {
@@ -572,24 +625,18 @@ fn find_unique_key(
     Ok(found)
 }
 
-fn read_key_promoted(settings_path: &str, key_name: &str) -> Result<Promoted, ()> {
-    let key = open_key(&format!("{settings_path}\\{key_name}"), KEY_READ).map_err(|_| ())?;
-    Ok(match read_dword_value(key.0, "IsPromoted")? {
+fn read_handle_promoted(key: HKEY) -> Result<Promoted, ()> {
+    Ok(match read_dword_value(key, "IsPromoted")? {
         Some(value) => Promoted::Value(value),
         None => Promoted::Missing,
     })
 }
 
-fn set_key_promoted(settings_path: &str, key_name: &str, value: Promoted) -> Result<(), ()> {
-    let key = open_key(
-        &format!("{settings_path}\\{key_name}"),
-        KEY_READ | KEY_SET_VALUE,
-    )
-    .map_err(|_| ())?;
+fn set_handle_promoted(key: HKEY, value: Promoted) -> Result<(), ()> {
     let name = wide("IsPromoted");
     match value {
         Promoted::Missing => {
-            let result = unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) };
+            let result = unsafe { RegDeleteValueW(key, PCWSTR(name.as_ptr())) };
             if result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND {
                 return Err(());
             }
@@ -597,12 +644,24 @@ fn set_key_promoted(settings_path: &str, key_name: &str, value: Promoted) -> Res
         Promoted::Value(value) => {
             let bytes = value.to_le_bytes();
             let result = unsafe {
-                RegSetValueExW(key.0, PCWSTR(name.as_ptr()), None, REG_DWORD, Some(&bytes))
+                RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_DWORD, Some(&bytes))
             };
             if result != ERROR_SUCCESS {
                 return Err(());
             }
         }
+    }
+    Ok(())
+}
+
+fn key_matches(key: HKEY, guid: GUID, wanted_exe: &str) -> Result<(), ()> {
+    let icon_guid = read_string_value(key, "IconGuid")?.ok_or(())?;
+    if parse_guid_text(&icon_guid).ok_or(())? != guid {
+        return Err(());
+    }
+    let executable_path = read_string_value(key, "ExecutablePath")?.ok_or(())?;
+    if normalize_executable_path(&executable_path)? != wanted_exe {
+        return Err(());
     }
     Ok(())
 }
@@ -615,9 +674,11 @@ struct Store {
     executable: PathBuf,
     settings_path: String,
     record_dir: PathBuf,
-    /// Slots this Store actually promoted in this process; a rollback must
-    /// not claim a value changed externally to the same number.
-    written: Cell<[bool; MAX_SLOTS as usize]>,
+    /// Slots whose promotion this process verified on the registry even when
+    /// persisting the confirmed recovery record failed and rollback failed.
+    /// Only the same process may use this to retry restoring the verified
+    /// write; after a crash the unconfirmed record stays conservative.
+    known_writes: RefCell<BTreeSet<SlotId>>,
 }
 
 impl Store {
@@ -627,32 +688,74 @@ impl Store {
             executable,
             settings_path: SETTINGS_PATH.to_owned(),
             record_dir,
-            written: Cell::new([false; MAX_SLOTS as usize]),
+            known_writes: RefCell::new(BTreeSet::new()),
         }
     }
 
-    fn guid(&self, slot: u8) -> Result<GUID, ()> {
-        slot_guid(&self.identifier, &self.executable, slot).ok_or(())
+    fn known_write(&self, slot: SlotId) -> bool {
+        self.known_writes.borrow().contains(&slot)
     }
 
-    fn find_key(&self, slot: u8) -> Result<Option<String>, ()> {
+    fn set_known_write(&self, slot: SlotId, value: bool) {
+        if value {
+            self.known_writes.borrow_mut().insert(slot);
+        } else {
+            self.known_writes.borrow_mut().remove(&slot);
+        }
+    }
+
+    fn guid(&self, slot: SlotId) -> Result<GUID, ()> {
+        Ok(slot_guid(&self.identifier, &self.executable, slot))
+    }
+
+    fn find_key(&self, slot: SlotId) -> Result<Option<String>, ()> {
         find_unique_key(&self.settings_path, self.guid(slot)?, &self.executable)
     }
 
-    fn wait_key(&self, slot: u8) -> Result<String, ()> {
+    fn open_matching(
+        &self,
+        slot: SlotId,
+        key_name: &str,
+        access: REG_SAM_FLAGS,
+    ) -> Result<Key, ()> {
+        let key =
+            open_key(&format!("{}\\{}", self.settings_path, key_name), access).map_err(|_| ())?;
+        let guid = self.guid(slot)?;
+        let wanted = normalize_executable_path(&self.executable.to_string_lossy())?;
+        key_matches(key.0, guid, &wanted)?;
+        Ok(key)
+    }
+
+    /// Waits boundedly for Explorer's settings keys for all slots in one
+    /// batch, sharing a single deadline; `allowed` is checked between polls
+    /// so closing or switching the setting off cancels quickly.
+    fn wait_keys_checked(&self, slots: &[SlotId], allowed: &dyn Fn() -> bool) -> Result<(), ()> {
         let deadline = Instant::now() + KEY_WAIT;
+        let mut pending = slots.to_vec();
         loop {
-            if let Some(key) = self.find_key(slot)? {
-                return Ok(key);
-            }
-            if Instant::now() >= deadline {
+            if !allowed() {
                 return Err(());
             }
-            std::thread::sleep(KEY_POLL);
+            let mut waiting = Vec::with_capacity(pending.len());
+            for slot in pending {
+                if self.find_key(slot)?.is_none() {
+                    waiting.push(slot);
+                }
+            }
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(());
+            }
+            let wait = KEY_POLL.min(deadline.saturating_duration_since(now));
+            std::thread::sleep(wait);
+            pending = waiting;
         }
     }
 
-    fn load_record(&self, slot: u8) -> Result<Record, ()> {
+    fn load_record(&self, slot: SlotId) -> Result<Record, ()> {
         let bytes = std::fs::read(record_path(&self.record_dir, slot)).map_err(|_| ())?;
         let record: Record = serde_json::from_slice(&bytes).map_err(|_| ())?;
         if record.version != RECORD_VERSION
@@ -679,14 +782,17 @@ impl Store {
         Ok(record)
     }
 
-    fn promoted(&self, slot: u8) -> Result<Promoted, ()> {
+    fn promoted(&self, slot: SlotId) -> Result<Promoted, ()> {
         match self.find_key(slot)? {
-            Some(key) => read_key_promoted(&self.settings_path, &key),
+            Some(key) => {
+                let opened = self.open_matching(slot, &key, KEY_READ)?;
+                read_handle_promoted(opened.0)
+            }
             None => Ok(Promoted::Missing),
         }
     }
 
-    fn save_recovery(&self, slot: u8, edit: Edit) -> Result<(), ()> {
+    fn save_recovery(&self, slot: SlotId, edit: Edit) -> Result<(), ()> {
         let guid = self.guid(slot)?;
         let before = match edit.before {
             Promoted::Missing => None,
@@ -705,73 +811,127 @@ impl Store {
                 executable: self.executable.to_string_lossy().into_owned(),
                 before,
                 wrote: edit.wrote,
+                confirmed: false,
             },
-        )?;
-        let mut written = self.written.get();
-        written[slot as usize] = false;
-        self.written.set(written);
-        Ok(())
+        )
     }
 
-    fn set_promoted(&self, slot: u8, value: Promoted) -> Result<(), ()> {
+    #[cfg(test)]
+    fn set_promoted(&self, slot: SlotId, value: Promoted) -> Result<(), ()> {
+        self.set_promoted_checked(slot, value, &|| true)
+    }
+
+    fn set_promoted_checked(
+        &self,
+        slot: SlotId,
+        value: Promoted,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<(), ()> {
         let record = self.load_record(slot)?;
-        let guid = self.guid(slot)?;
         let before = record
             .before
             .map(Promoted::Value)
             .unwrap_or(Promoted::Missing);
         let wrote = Promoted::Value(record.wrote);
-        let key = if value == wrote {
-            let deadline = Instant::now() + KEY_WAIT;
-            loop {
-                if let Some(key) = find_unique_key(&self.settings_path, guid, &self.executable)? {
-                    break key;
-                }
-                if Instant::now() >= deadline {
-                    return Err(());
-                }
-                std::thread::sleep(KEY_POLL);
-            }
-        } else if value == before {
-            self.find_key(slot)?.ok_or(())?
-        } else {
-            return Err(());
-        };
-        let current = read_key_promoted(&self.settings_path, &key)?;
         if value == wrote {
-            // Re-check just before the write; an external edit wins.
+            if record.confirmed || !allowed() {
+                return Err(());
+            }
+            // The batch key wait already established the key in one shared
+            // bounded wait; this reuses it instead of opening a fresh 800 ms
+            // deadline per promotion.
+            let key_name = self.find_key(slot)?.ok_or(())?;
+            let key = self.open_matching(slot, &key_name, KEY_READ | KEY_SET_VALUE)?;
+            // Re-check the value on the same opened key handle that will be
+            // written; an external edit or identity replacement wins.
+            let current = read_handle_promoted(key.0)?;
             if current != before {
                 return Err(());
             }
-            // From this attempt on only restoring our own value is safe even
-            // if the write or its read-back is uncertain.
-            let mut written = self.written.get();
-            written[slot as usize] = true;
-            self.written.set(written);
-            set_key_promoted(&self.settings_path, &key, wrote)?;
-            if read_key_promoted(&self.settings_path, &key)? != wrote {
+            if !allowed() {
                 return Err(());
             }
-        } else {
-            // Only restore the value this record wrote; a later change stays.
-            // An external value that merely equals `wrote` was never ours to
-            // roll back unless this process actually wrote it.
-            if current != wrote || !self.written.get()[slot as usize] {
+            set_handle_promoted(key.0, wrote)?;
+            if read_handle_promoted(key.0)? != wrote {
+                return Err(());
+            }
+            if confirm_record(
+                &self.record_dir,
+                &Record {
+                    version: record.version,
+                    identifier: record.identifier,
+                    slot: record.slot,
+                    guid: record.guid.clone(),
+                    executable: record.executable.clone(),
+                    before: record.before,
+                    wrote: record.wrote,
+                    confirmed: true,
+                },
+            )
+            .is_err()
+            {
+                // Our write was verified on this already identity-checked key
+                // handle. Roll back on the same key only after re-checking
+                // its identity and value, and require a read-back.
+                let guid_ok = self.guid(slot).ok();
+                let wanted_ok = normalize_executable_path(&self.executable.to_string_lossy()).ok();
+                let verified = matches!(
+                    (guid_ok, wanted_ok),
+                    (Some(guid), Some(wanted))
+                        if key_matches(key.0, guid, &wanted).is_ok()
+                            && read_handle_promoted(key.0) == Ok(wrote)
+                );
+                let rollback = verified && {
+                    #[cfg(test)]
+                    let allowed = !FAIL_ROLLBACK.with(|fail| fail.replace(false));
+                    #[cfg(not(test))]
+                    let allowed = true;
+                    allowed
+                        && set_handle_promoted(key.0, before).is_ok()
+                        && read_handle_promoted(key.0) == Ok(before)
+                };
+                if rollback {
+                    let _ = clear_record(&self.record_dir, slot);
+                } else {
+                    // Keep the process-local proof of our verified write so
+                    // bounded cleanup can retry restoring the same verified
+                    // key. A crash loses this memory and leaves the
+                    // unconfirmed record conservative.
+                    self.set_known_write(slot, true);
+                }
+                return Err(());
+            }
+            Ok(())
+        } else if value == before {
+            // Restore only a confirmed write or a write this same process
+            // verified even though persisting its confirmation failed.
+            if !record.confirmed && !self.known_write(slot) {
                 return Ok(());
             }
-            set_key_promoted(&self.settings_path, &key, before)?;
-            if read_key_promoted(&self.settings_path, &key)? != before {
+            let Some(key_name) = self.find_key(slot)? else {
+                self.set_known_write(slot, false);
+                return Ok(());
+            };
+            let key = self.open_matching(slot, &key_name, KEY_READ | KEY_SET_VALUE)?;
+            if read_handle_promoted(key.0)? != wrote {
+                // An external change or an already-restored value wins.
+                self.set_known_write(slot, false);
+                return Ok(());
+            }
+            set_handle_promoted(key.0, before)?;
+            if read_handle_promoted(key.0)? != before {
                 return Err(());
             }
+            self.set_known_write(slot, false);
+            Ok(())
+        } else {
+            Err(())
         }
-        Ok(())
     }
 
-    fn clear_recovery(&self, slot: u8) -> Result<(), ()> {
+    fn clear_recovery(&self, slot: SlotId) -> Result<(), ()> {
         clear_record(&self.record_dir, slot)?;
-        let mut written = self.written.get();
-        written[slot as usize] = false;
-        self.written.set(written);
+        self.set_known_write(slot, false);
         Ok(())
     }
 
@@ -792,15 +952,13 @@ impl Store {
             let record: Record = serde_json::from_slice(&bytes).map_err(|_| ())?;
             if record.version != RECORD_VERSION
                 || record.identifier != self.identifier
-                || record.slot >= MAX_SLOTS
                 || record.executable.is_empty()
                 || name != format!("slot-{}.json", record.slot)
             {
                 return Err(());
             }
             let guid = parse_guid_text(&record.guid).ok_or(())?;
-            let expected =
-                slot_guid(&self.identifier, Path::new(&record.executable), record.slot).ok_or(())?;
+            let expected = slot_guid(&self.identifier, Path::new(&record.executable), record.slot);
             if guid != expected {
                 return Err(());
             }
@@ -814,41 +972,53 @@ impl Store {
             records.push((entry.path(), record, guid));
         }
         records.sort_by_key(|(_, record, _)| record.slot);
+        let total = records.len();
         for (path, record, guid) in records {
+            if !record.confirmed {
+                // The record itself was validated above; without a confirmed
+                // write there is no safe registry restore, so discard it
+                // without enumerating Explorer's notification settings.
+                std::fs::remove_file(&path).map_err(|_| ())?;
+                continue;
+            }
             let before = record
                 .before
                 .map(Promoted::Value)
                 .unwrap_or(Promoted::Missing);
             let found = find_unique_key(&self.settings_path, guid, Path::new(&record.executable))?;
-            let current = match found.as_deref() {
-                Some(key) => read_key_promoted(&self.settings_path, key)?,
-                None => Promoted::Missing,
-            };
-            let edit = Edit {
-                before,
-                wrote: record.wrote,
-            };
-            match super::undo(&edit, current) {
-                super::Undo::Keep => {}
-                super::Undo::Delete => {
-                    let key = found.ok_or(())?;
-                    set_key_promoted(&self.settings_path, &key, Promoted::Missing)?;
-                    if read_key_promoted(&self.settings_path, &key)? != Promoted::Missing {
-                        return Err(());
+            if let Some(key_name) = found {
+                let wanted = normalize_executable_path(&record.executable)?;
+                let key = open_key(
+                    &format!("{}\\{}", self.settings_path, key_name),
+                    KEY_READ | KEY_SET_VALUE,
+                )
+                .map_err(|_| ())?;
+                key_matches(key.0, guid, &wanted)?;
+                let current = read_handle_promoted(key.0)?;
+                let edit = Edit {
+                    before,
+                    wrote: record.wrote,
+                };
+                match super::undo(&edit, current) {
+                    super::Undo::Keep => {}
+                    super::Undo::Delete => {
+                        set_handle_promoted(key.0, Promoted::Missing)?;
+                        if read_handle_promoted(key.0)? != Promoted::Missing {
+                            return Err(());
+                        }
                     }
-                }
-                super::Undo::Set(value) => {
-                    let key = found.ok_or(())?;
-                    set_key_promoted(&self.settings_path, &key, Promoted::Value(value))?;
-                    if read_key_promoted(&self.settings_path, &key)? != Promoted::Value(value) {
-                        return Err(());
+                    super::Undo::Set(value) => {
+                        set_handle_promoted(key.0, Promoted::Value(value))?;
+                        if read_handle_promoted(key.0)? != Promoted::Value(value) {
+                            return Err(());
+                        }
                     }
                 }
             }
             std::fs::remove_file(&path).map_err(|_| ())?;
-            let mut written = self.written.get();
-            written[record.slot as usize] = false;
-            self.written.set(written);
+        }
+        if total > 0 {
+            log::info!(target: "argus_taskbar", "taskbar reserve: recovery ok records={total}");
         }
         Ok(())
     }
@@ -893,13 +1063,85 @@ fn blank_icon() -> Option<HICON> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoveOutcome {
+    /// `NIM_DELETE` was accepted.
+    Removed,
+    /// The owning control window is gone, so its notification icons are gone
+    /// with it and tracking can end without blocking a new host.
+    HostLost,
+    /// `NIM_DELETE` failed and `GetRect` still finds the icon.
+    StillPresent,
+    /// `NIM_DELETE` failed and `GetRect` has no geometry: not proof of removal.
+    Unconfirmed,
+}
+
+impl RemoveOutcome {
+    fn cleared(self) -> bool {
+        matches!(self, Self::Removed | Self::HostLost)
+    }
+}
+
+fn classify_remove(window_alive: bool, delete_ok: bool, rect: Option<[i32; 4]>) -> RemoveOutcome {
+    if !window_alive {
+        return RemoveOutcome::HostLost;
+    }
+    if delete_ok {
+        return RemoveOutcome::Removed;
+    }
+    if rect.is_some() {
+        RemoveOutcome::StillPresent
+    } else {
+        RemoveOutcome::Unconfirmed
+    }
+}
+
+struct ReaddOutcome {
+    result: Result<(), ()>,
+    deleted: bool,
+    added: bool,
+}
+
+/// Sequence the promotion re-add with the gate checked before the delete,
+/// after the delete and after the add, so cancellation between DELETE and ADD
+/// never mounts a stale icon. The call results are reported so a confirmed
+/// delete can be remembered even when the re-add is cancelled.
+fn run_readd(
+    allowed: &dyn Fn() -> bool,
+    delete: impl FnOnce() -> bool,
+    add: impl FnOnce() -> bool,
+) -> ReaddOutcome {
+    let mut outcome = ReaddOutcome {
+        result: Err(()),
+        deleted: false,
+        added: false,
+    };
+    if !allowed() {
+        return outcome;
+    }
+    outcome.deleted = delete();
+    if !allowed() {
+        return outcome;
+    }
+    outcome.added = add();
+    if outcome.added && allowed() {
+        outcome.result = Ok(());
+    }
+    outcome
+}
+
 /// Real shell seam: placeholders are owned by the monitor's existing control
 /// window, so Explorer removal and thread shutdown use the normal path.
 pub(super) struct Win32Shell {
     store: Store,
     hwnd: HWND,
     icon: Option<HICON>,
-    _lock: SessionLock,
+    lock: Mutex<Option<SessionLock>>,
+    gate: Live,
+    /// Slots whose notification icon was already confirmed removed (for
+    /// example a successful DELETE before a cancelled re-add) or whose owner
+    /// window is gone; cleanup can stop tracking them without GetRect guesses.
+    absent: RefCell<BTreeSet<SlotId>>,
 }
 
 impl Win32Shell {
@@ -908,18 +1150,45 @@ impl Win32Shell {
         executable: PathBuf,
         control: HWND,
         record_dir: PathBuf,
-        lock: SessionLock,
+        lock: Option<SessionLock>,
+        gate: Live,
     ) -> Self {
         Self {
             store: Store::new(identifier, executable, record_dir),
             hwnd: control,
             icon: None,
-            _lock: lock,
+            lock: Mutex::new(lock),
+            gate,
+            absent: RefCell::new(BTreeSet::new()),
         }
+    }
+
+    fn is_absent(&self, slot: SlotId) -> bool {
+        self.absent.borrow().contains(&slot)
+    }
+
+    fn set_absent(&self, slot: SlotId, value: bool) {
+        if value {
+            self.absent.borrow_mut().insert(slot);
+        } else {
+            self.absent.borrow_mut().remove(&slot);
+        }
+    }
+
+    fn ensure_lock(&self) -> bool {
+        let mut lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if lock.is_none() {
+            *lock = acquire_user_lock();
+        }
+        lock.is_some()
     }
 
     fn window_ok(&self) -> bool {
         !self.hwnd.0.is_null() && unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+    }
+
+    fn live(&self) -> bool {
+        self.window_ok() && (self.gate)()
     }
 
     fn icon(&mut self) -> Option<HICON> {
@@ -929,7 +1198,7 @@ impl Win32Shell {
         self.icon
     }
 
-    fn data(&mut self, slot: u8) -> Option<NOTIFYICONDATAW> {
+    fn data(&mut self, slot: SlotId) -> Option<NOTIFYICONDATAW> {
         let guid = self.store.guid(slot).ok()?;
         let icon = self.icon()?;
         Some(NOTIFYICONDATAW {
@@ -946,7 +1215,7 @@ impl Win32Shell {
     fn notify(
         &mut self,
         message: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE,
-        slot: u8,
+        slot: SlotId,
     ) -> bool {
         let Some(data) = self.data(slot) else {
             return false;
@@ -954,13 +1223,26 @@ impl Win32Shell {
         crate::shell::notify_icon(message, &data)
     }
 
-    fn readd(&mut self, slot: u8) -> Result<(), ()> {
-        let _ = self.notify(NIM_DELETE, slot);
-        if self.notify(NIM_ADD, slot) {
-            Ok(())
-        } else {
-            Err(())
+    fn readd(&mut self, slot: SlotId) -> Result<(), ()> {
+        let Some(data) = self.data(slot) else {
+            return Err(());
+        };
+        let window = self.hwnd;
+        let gate = self.gate.clone();
+        let live =
+            || !window.0.is_null() && unsafe { IsWindow(Some(window)) }.as_bool() && (gate)();
+        let outcome = run_readd(
+            &live,
+            || crate::shell::notify_icon(NIM_DELETE, &data),
+            || crate::shell::notify_icon(NIM_ADD, &data),
+        );
+        if outcome.deleted {
+            self.set_absent(slot, true);
         }
+        if outcome.added {
+            self.set_absent(slot, false);
+        }
+        outcome.result
     }
 }
 
@@ -982,13 +1264,16 @@ impl Shell for Win32Shell {
         self
     }
     fn available(&self) -> bool {
-        self.window_ok()
+        self.ensure_lock() && self.live()
     }
     fn recover(&mut self) -> Result<(), ()> {
+        if !self.ensure_lock() {
+            return Err(());
+        }
         self.store.recover()
     }
-    fn add(&mut self, slot: u8) -> Result<(), ()> {
-        if slot >= MAX_SLOTS || !self.window_ok() {
+    fn add(&mut self, slot: SlotId) -> Result<(), ()> {
+        if !self.ensure_lock() || !self.live() {
             return Err(());
         }
         let Some(data) = self.data(slot) else {
@@ -996,33 +1281,51 @@ impl Shell for Win32Shell {
         };
         if !crate::shell::notify_icon(NIM_ADD, &data) {
             let _ = crate::shell::notify_icon(NIM_DELETE, &data);
-            if !crate::shell::notify_icon(NIM_ADD, &data) {
+            if !self.live() || !crate::shell::notify_icon(NIM_ADD, &data) {
                 return Err(());
             }
         }
-        // Explorer writes the icon's settings key asynchronously; wait for
-        // it so the original value is read before any edit is planned.
-        if self.store.wait_key(slot).is_err() {
-            let _ = crate::shell::notify_icon(NIM_DELETE, &data);
-            return Err(());
-        }
+        self.set_absent(slot, false);
         Ok(())
     }
-    fn remove(&mut self, slot: u8) -> Result<(), ()> {
-        if slot >= MAX_SLOTS || !self.window_ok() {
+    fn wait_keys(&mut self, slots: &[SlotId]) -> Result<(), ()> {
+        if !self.ensure_lock() || !self.window_ok() {
             return Err(());
         }
-        if self.notify(NIM_DELETE, slot) || self.rect(slot).is_none() {
+        let live = || self.live();
+        self.store.wait_keys_checked(slots, &live)
+    }
+    fn remove(&mut self, slot: SlotId) -> Result<(), ()> {
+        // A destroyed owner window takes its notification icons with it, and
+        // a confirmed earlier delete already proved the icon absent: tracking
+        // can end cleanly instead of blocking new work forever.
+        if !self.window_ok() || self.is_absent(slot) {
+            return Ok(());
+        }
+        if !self.ensure_lock() {
+            return Err(());
+        }
+        let deleted = self.notify(NIM_DELETE, slot);
+        if deleted {
+            self.set_absent(slot, true);
+        }
+        let alive = self.window_ok();
+        let rect = if deleted || !alive {
+            None
+        } else {
+            self.rect(slot)
+        };
+        if classify_remove(alive, deleted, rect).cleared() {
             Ok(())
         } else {
             Err(())
         }
     }
-    fn guid(&self, slot: u8) -> Option<GUID> {
+    fn guid(&self, slot: SlotId) -> Option<GUID> {
         self.store.guid(slot).ok()
     }
-    fn rect(&self, slot: u8) -> Option<[i32; 4]> {
-        if slot >= MAX_SLOTS || !self.window_ok() {
+    fn rect(&self, slot: SlotId) -> Option<[i32; 4]> {
+        if !self.window_ok() {
             return None;
         }
         let guid = self.store.guid(slot).ok()?;
@@ -1040,20 +1343,43 @@ impl Shell for Win32Shell {
             rect.bottom,
         ])
     }
-    fn promoted(&mut self, slot: u8) -> Result<Promoted, ()> {
+    fn promoted(&mut self, slot: SlotId) -> Result<Promoted, ()> {
+        if !self.ensure_lock() {
+            return Err(());
+        }
         self.store.promoted(slot)
     }
-    fn save_recovery(&mut self, slot: u8, edit: Edit) -> Result<(), ()> {
+    fn save_recovery(&mut self, slot: SlotId, edit: Edit) -> Result<(), ()> {
+        if !self.ensure_lock() {
+            return Err(());
+        }
         self.store.save_recovery(slot, edit)
     }
-    fn set_promoted(&mut self, slot: u8, value: Promoted) -> Result<(), ()> {
-        self.store.set_promoted(slot, value)?;
+    fn set_promoted(&mut self, slot: SlotId, value: Promoted) -> Result<(), ()> {
+        if !self.ensure_lock() {
+            return Err(());
+        }
         if value == Promoted::Value(1) {
+            if !self.live() {
+                return Err(());
+            }
+            let live = || self.live();
+            self.store.set_promoted_checked(slot, value, &live)?;
+            // The setting may have closed while the key was awaited or the
+            // write went through: do not re-add the icon in that case.
+            if !live() {
+                return Err(());
+            }
             self.readd(slot)?;
+        } else {
+            self.store.set_promoted_checked(slot, value, &|| true)?;
         }
         Ok(())
     }
-    fn clear_recovery(&mut self, slot: u8) -> Result<(), ()> {
+    fn clear_recovery(&mut self, slot: SlotId) -> Result<(), ()> {
+        if !self.ensure_lock() {
+            return Err(());
+        }
         self.store.clear_recovery(slot)
     }
 }
@@ -1118,59 +1444,7 @@ mod tests {
             promoted: Option<u32>,
             wrong_type: bool,
         ) {
-            let path = format!(r"{}\{}", self.root, name);
-            let wide_path = wide(&path);
-            let mut key = HKEY::default();
-            let result = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    PCWSTR(wide_path.as_ptr()),
-                    None,
-                    PCWSTR::null(),
-                    windows::Win32::System::Registry::REG_OPTION_NON_VOLATILE,
-                    KEY_ALL_ACCESS,
-                    None,
-                    &mut key,
-                    None,
-                )
-            };
-            assert_eq!(result, ERROR_SUCCESS);
-            let set_string = |value_name: &str, value: &str| {
-                let name = wide(value_name);
-                let data = wide(value);
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 2)
-                };
-                let result = unsafe {
-                    RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes))
-                };
-                assert_eq!(result, ERROR_SUCCESS);
-            };
-            if let Some(guid) = guid {
-                set_string("IconGuid", guid);
-            }
-            if let Some(executable) = executable {
-                set_string("ExecutablePath", executable);
-            }
-            if let Some(value) = promoted {
-                let name = wide("IsPromoted");
-                let result = if wrong_type {
-                    let data = wide("one");
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 2)
-                    };
-                    unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes)) }
-                } else {
-                    let bytes = value.to_le_bytes();
-                    unsafe {
-                        RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_DWORD, Some(&bytes))
-                    }
-                };
-                assert_eq!(result, ERROR_SUCCESS);
-            }
-            unsafe {
-                let _ = RegCloseKey(key);
-            }
+            create_key_under(&self.root, name, guid, executable, promoted, wrong_type);
         }
 
         fn key_exists(&self, name: &str) -> bool {
@@ -1183,6 +1457,10 @@ mod tests {
         }
 
         fn set_promoted(&self, name: &str, value: u32) {
+            self.set_dword(name, "IsPromoted", value);
+        }
+
+        fn set_string(&self, name: &str, value_name: &str, value: &str) {
             let path = format!(r"{}\{}", self.root, name);
             let wide_path = wide(&path);
             let mut key = HKEY::default();
@@ -1198,7 +1476,38 @@ mod tests {
                 },
                 ERROR_SUCCESS
             );
-            let value_name = wide("IsPromoted");
+            let value_name = wide(value_name);
+            let data = wide(value);
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 2) };
+            assert_eq!(
+                unsafe {
+                    RegSetValueExW(key, PCWSTR(value_name.as_ptr()), None, REG_SZ, Some(bytes))
+                },
+                ERROR_SUCCESS
+            );
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+
+        fn set_dword(&self, name: &str, value_name: &str, value: u32) {
+            let path = format!(r"{}\{}", self.root, name);
+            let wide_path = wide(&path);
+            let mut key = HKEY::default();
+            assert_eq!(
+                unsafe {
+                    RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(wide_path.as_ptr()),
+                        None,
+                        KEY_SET_VALUE,
+                        &mut key,
+                    )
+                },
+                ERROR_SUCCESS
+            );
+            let value_name = wide(value_name);
             let bytes = value.to_le_bytes();
             assert_eq!(
                 unsafe {
@@ -1261,6 +1570,65 @@ mod tests {
         }
     }
 
+    fn create_key_under(
+        root: &str,
+        name: &str,
+        guid: Option<&str>,
+        executable: Option<&str>,
+        promoted: Option<u32>,
+        wrong_type: bool,
+    ) {
+        let path = format!(r"{root}\{name}");
+        let wide_path = wide(&path);
+        let mut key = HKEY::default();
+        let result = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_path.as_ptr()),
+                None,
+                PCWSTR::null(),
+                windows::Win32::System::Registry::REG_OPTION_NON_VOLATILE,
+                KEY_ALL_ACCESS,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        assert_eq!(result, ERROR_SUCCESS);
+        let set_string = |value_name: &str, value: &str| {
+            let name = wide(value_name);
+            let data = wide(value);
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 2) };
+            let result =
+                unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes)) };
+            assert_eq!(result, ERROR_SUCCESS);
+        };
+        if let Some(guid) = guid {
+            set_string("IconGuid", guid);
+        }
+        if let Some(executable) = executable {
+            set_string("ExecutablePath", executable);
+        }
+        if let Some(value) = promoted {
+            let name = wide("IsPromoted");
+            let result = if wrong_type {
+                let data = wide("one");
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 2)
+                };
+                unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes)) }
+            } else {
+                let bytes = value.to_le_bytes();
+                unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_DWORD, Some(&bytes)) }
+            };
+            assert_eq!(result, ERROR_SUCCESS);
+        }
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+    }
+
     fn temp_records(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "argus-reserve-{}-{}-{}",
@@ -1295,14 +1663,14 @@ mod tests {
             root,
             true
         ));
-        assert!(verification_gate_allowed(
+        assert!(adapter_gate_allowed(
             "dev.argus.taskmanager.test.reserve",
             flag,
             root,
             true,
             false
         ));
-        assert!(!verification_gate_allowed(
+        assert!(!adapter_gate_allowed(
             "dev.argus.taskmanager.test.reserve",
             flag,
             root,
@@ -1342,15 +1710,74 @@ mod tests {
     }
 
     #[test]
-    fn verification_gate_rejects_test_process_with_all_other_conditions() {
+    fn test_processes_never_pass_even_with_all_other_conditions() {
         let flag = Some(OsStr::new("1"));
         let root = Some(OsStr::new(r"C:\Temp\argus"));
-        assert!(!verification_gate_allowed(
+        assert!(!adapter_gate_allowed(
             "dev.argus.taskmanager.test.reserve",
             flag,
             root,
             true,
             true
+        ));
+        assert!(!adapter_gate_allowed(
+            "dev.argus.taskmanager",
+            None,
+            None,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn ordinary_launches_pass_without_experiment_variables_and_test_identities_stay_gated() {
+        let flag = Some(OsStr::new("1"));
+        let root = Some(OsStr::new(r"C:\Temp\argus"));
+        // A normal release or development identity uses the adapter without
+        // any experiment variables once its setting is enabled.
+        for identifier in [
+            "dev.argus.taskmanager",
+            "dev.argus.taskmanager.devbuild.worktree",
+            "bad",
+            "",
+        ] {
+            assert!(adapter_gate_allowed(identifier, None, None, false, false));
+        }
+        assert!(adapter_gate_allowed(
+            "dev.argus.taskmanager",
+            flag,
+            root,
+            true,
+            false
+        ));
+        // Test identities stay behind the explicit legacy entry.
+        assert!(!adapter_gate_allowed(
+            "dev.argus.taskmanager.test.reserve",
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(!adapter_gate_allowed(
+            "dev.argus.taskmanager.test.reserve",
+            None,
+            root,
+            true,
+            false
+        ));
+        assert!(!adapter_gate_allowed(
+            "dev.argus.taskmanager.test.reserve",
+            flag,
+            None,
+            true,
+            false
+        ));
+        assert!(!adapter_gate_allowed(
+            "dev.argus.taskmanager.test.reserve",
+            flag,
+            root,
+            false,
+            false
         ));
     }
 
@@ -1387,7 +1814,7 @@ mod tests {
         let store = test_store(&registry, dir);
         let guid = store.guid(0).unwrap();
         let text = guid_text(&guid);
-        let other = slot_guid(&store.identifier, &store.executable, 1).unwrap();
+        let other = slot_guid(&store.identifier, &store.executable, 1);
         registry.add_key(
             "other-guid",
             &guid_text(&other),
@@ -1396,7 +1823,7 @@ mod tests {
             false,
         );
         registry.add_key("other-path", &text, r"C:\Other\argus.exe", None, false);
-        let third = slot_guid(&store.identifier, &store.executable, 2).unwrap();
+        let third = slot_guid(&store.identifier, &store.executable, 2);
         registry.add_key(
             "other-guid-again",
             &guid_text(&third),
@@ -1491,6 +1918,90 @@ mod tests {
     }
 
     #[test]
+    fn failed_confirmation_rolls_back_verified_write_on_same_key() {
+        for before in [None, Some(0u32)] {
+            let label = format!("confirm-rollback-{before:?}");
+            let registry = TempRegistry::new(&label);
+            let dir = temp_records(&label);
+            let store = test_store(&registry, dir.clone());
+            let guid = store.guid(0).unwrap();
+            registry.add_key(
+                "slot",
+                &guid_text(&guid),
+                r"C:\Program Files\Argus\argus.exe",
+                before,
+                false,
+            );
+            let value = before.map(Promoted::Value).unwrap_or(Promoted::Missing);
+            let edit = super::super::edit_before(value).unwrap();
+            store.save_recovery(0, edit).unwrap();
+            super::FAIL_CONFIRM.with(|fail| fail.set(true));
+            assert_eq!(store.set_promoted(0, Promoted::Value(1)), Err(()));
+            assert_eq!(registry.promoted("slot"), before, "{before:?}");
+            assert!(!record_path(&dir, 0).exists(), "{before:?}");
+            assert!(!store.known_write(0), "{before:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn failed_rollback_keeps_in_process_known_write_for_retry_and_crash_stays_conservative() {
+        // Same process: the verified write is kept for bounded cleanup retry
+        // even though the on-disk record is still unconfirmed.
+        let registry = TempRegistry::new("rollback-retry");
+        let dir = temp_records("rollback-retry");
+        let store = test_store(&registry, dir.clone());
+        let guid = store.guid(0).unwrap();
+        registry.add_key(
+            "slot",
+            &guid_text(&guid),
+            r"C:\Program Files\Argus\argus.exe",
+            Some(0),
+            false,
+        );
+        let edit = super::super::edit_before(Promoted::Value(0)).unwrap();
+        store.save_recovery(0, edit).unwrap();
+        super::FAIL_CONFIRM.with(|fail| fail.set(true));
+        super::FAIL_ROLLBACK.with(|fail| fail.set(true));
+        assert_eq!(store.set_promoted(0, Promoted::Value(1)), Err(()));
+        assert_eq!(registry.promoted("slot"), Some(1));
+        assert!(record_path(&dir, 0).exists());
+        assert!(store.known_write(0));
+        assert_eq!(store.set_promoted(0, Promoted::Value(0)), Ok(()));
+        assert_eq!(registry.promoted("slot"), Some(0));
+        assert!(!store.known_write(0));
+        store.clear_recovery(0).unwrap();
+        assert!(!record_path(&dir, 0).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Crash/new process: losing the in-memory proof leaves the
+        // unconfirmed record conservative and never rewrites the registry.
+        let registry = TempRegistry::new("rollback-crash");
+        let dir = temp_records("rollback-crash");
+        let store = test_store(&registry, dir.clone());
+        let guid = store.guid(0).unwrap();
+        registry.add_key(
+            "slot",
+            &guid_text(&guid),
+            r"C:\Program Files\Argus\argus.exe",
+            Some(0),
+            false,
+        );
+        let edit = super::super::edit_before(Promoted::Value(0)).unwrap();
+        store.save_recovery(0, edit).unwrap();
+        super::FAIL_CONFIRM.with(|fail| fail.set(true));
+        super::FAIL_ROLLBACK.with(|fail| fail.set(true));
+        assert_eq!(store.set_promoted(0, Promoted::Value(1)), Err(()));
+        assert_eq!(registry.promoted("slot"), Some(1));
+        assert!(record_path(&dir, 0).exists());
+        let restarted = test_store(&registry, dir.clone());
+        assert_eq!(restarted.recover(), Ok(()));
+        assert_eq!(registry.promoted("slot"), Some(1));
+        assert!(!record_path(&dir, 0).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recovery_restores_own_written_value_and_skips_external_changes() {
         let registry = TempRegistry::new("recover");
         let dir = temp_records("recover");
@@ -1521,6 +2032,107 @@ mod tests {
         assert_eq!(registry.promoted("slot"), Some(0));
         assert!(!record_path(&store.record_dir, 0).exists());
         let _ = std::fs::remove_dir_all(&store.record_dir);
+    }
+
+    #[test]
+    fn stable_slot_guids_keep_existing_ids_and_extend_without_collision() {
+        let path = Path::new(r"C:\Program Files\Argus\argus.exe");
+        let text = |slot: SlotId| guid_text(&slot_guid("dev.argus.taskmanager", path, slot));
+        // The three previously accepted slots must keep their exact GUIDs.
+        assert_eq!(text(0), "{FFEDCF20-DB31-8CD3-B854-4EF7DB26A53B}");
+        assert_eq!(text(1), "{08A7CE9A-CBBB-85B8-9DF8-CE50ECA6308D}");
+        assert_eq!(text(2), "{D3F0AB5F-1BF3-8C91-92B4-93BD4776F1D2}");
+        // Slot 255 keeps the single-byte encoding; larger ids use the
+        // distinct extended encoding and remain unique.
+        assert_eq!(text(255), "{3F2FF25E-ADD3-8B7F-B4D3-A4FD4D33BF65}");
+        assert_ne!(text(255), text(256));
+        assert_ne!(text(256), text(257));
+        assert_ne!(text(256), text(1_000));
+        assert_ne!(text(1_000), text(1_001));
+    }
+
+    #[test]
+    fn recovery_restores_legacy_high_slot_records_and_ignores_foreign_ones() {
+        let registry = TempRegistry::new("unlimited-recover");
+        let dir = temp_records("unlimited-recover");
+        let store = test_store(&registry, dir.clone());
+
+        // A v1 legacy record with slot 2 written before this change: same
+        // numeric slot and GUID, restored to its original value.
+        let legacy_guid = store.guid(2).unwrap();
+        registry.add_key(
+            "legacy-slot-2",
+            &guid_text(&legacy_guid),
+            r"C:\Program Files\Argus\argus.exe",
+            Some(1),
+            false,
+        );
+        let legacy = serde_json::json!({
+            "version": 1,
+            "identifier": "dev.argus.taskmanager.test.reserve",
+            "slot": 2u32,
+            "guid": guid_text(&legacy_guid),
+            "executable": r"C:\Program Files\Argus\argus.exe",
+            "before": 0u32,
+            "wrote": 1u32,
+            "confirmed": true,
+        });
+        std::fs::write(record_path(&dir, 2), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        // Slots beyond the old three-slot range use the same record format.
+        for (name, slot) in [("slot-3", 3u64), ("slot-300", 300u64)] {
+            let guid = store.guid(slot).unwrap();
+            registry.add_key(
+                name,
+                &guid_text(&guid),
+                r"C:\Program Files\Argus\argus.exe",
+                Some(0),
+                false,
+            );
+            let edit = super::super::edit_before(Promoted::Value(0)).unwrap();
+            store.save_recovery(slot, edit).unwrap();
+            store.set_promoted(slot, Promoted::Value(1)).unwrap();
+            assert_eq!(registry.promoted(name), Some(1));
+        }
+        assert_eq!(store.recover(), Ok(()));
+        assert_eq!(registry.promoted("legacy-slot-2"), Some(0));
+        assert_eq!(registry.promoted("slot-3"), Some(0));
+        assert_eq!(registry.promoted("slot-300"), Some(0));
+        assert!(registry.key_exists("legacy-slot-2"));
+        assert!(!record_path(&dir, 2).exists());
+        assert!(!record_path(&dir, 3).exists());
+        assert!(!record_path(&dir, 300).exists());
+
+        // A record that does not prove this identity is left untouched and
+        // its unrelated notification icon value is never written.
+        let foreign_guid = slot_guid(
+            "dev.argus.taskmanager.other",
+            Path::new(r"C:\Program Files\Argus\argus.exe"),
+            7,
+        );
+        registry.add_key(
+            "foreign-slot-7",
+            &guid_text(&foreign_guid),
+            r"C:\Program Files\Argus\argus.exe",
+            Some(1),
+            false,
+        );
+        let foreign = serde_json::json!({
+            "version": 1,
+            "identifier": "dev.argus.taskmanager.other",
+            "slot": 7u32,
+            "guid": guid_text(&foreign_guid),
+            "executable": r"C:\Program Files\Argus\argus.exe",
+            "before": 0u32,
+            "wrote": 1u32,
+            "confirmed": true,
+        });
+        let foreign_path = record_path(&dir, 7);
+        std::fs::write(&foreign_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        assert_eq!(store.recover(), Err(()));
+        assert_eq!(registry.promoted("foreign-slot-7"), Some(1));
+        assert!(foreign_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1589,8 +2201,10 @@ mod tests {
         let edit = super::super::edit_before(Promoted::Missing).unwrap();
         store.save_recovery(0, edit).unwrap();
         assert_eq!(store.set_promoted(0, Promoted::Value(1)), Err(()));
-        assert_eq!(store.recover(), Err(()));
-        assert!(record_path(&store.record_dir, 0).exists());
+        // An unconfirmed record is discarded from its own identity alone;
+        // no registry enumeration or write may depend on the corrupt key.
+        assert_eq!(store.recover(), Ok(()));
+        assert!(!record_path(&store.record_dir, 0).exists());
         assert_eq!(registry.promoted("slot"), Some(0));
         let _ = std::fs::remove_dir_all(&store.record_dir);
     }
@@ -1619,7 +2233,7 @@ mod tests {
         store.set_promoted(0, Promoted::Value(1)).unwrap();
         registry.add_key(
             "opaque",
-            &guid_text(&slot_guid(&store.identifier, &store.executable, 2).unwrap()),
+            &guid_text(&slot_guid(&store.identifier, &store.executable, 2)),
             r"C:\Other\app.exe",
             None,
             false,
@@ -1715,9 +2329,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_entries_that_cannot_be_ruled_out_keep_record_and_writes() {
+    fn legacy_entries_that_cannot_be_ruled_out_reject_writes_and_discard_unconfirmed_record() {
         use windows::Win32::UI::Shell::FOLDERID_System;
-        fn keeps_record(label: &str, with_slot: bool, add_legacy: impl FnOnce(&TempRegistry)) {
+        fn rejects_registry_ops(
+            label: &str,
+            with_slot: bool,
+            add_legacy: impl FnOnce(&TempRegistry),
+        ) {
             let registry = TempRegistry::new(label);
             let dir = temp_records(label);
             let store = test_store(&registry, dir);
@@ -1751,8 +2369,11 @@ mod tests {
             } else {
                 assert!(!registry.key_exists("slot"), "{label}");
             }
-            assert_eq!(store.recover(), Err(()), "{label}");
-            assert!(record_path(&store.record_dir, 0).exists(), "{label}");
+            // The unconfirmed record must be cleaned directly after its own
+            // identity check, without enumerating these ambiguous registry
+            // entries, and must never write the registry.
+            assert_eq!(store.recover(), Ok(()), "{label}");
+            assert!(!record_path(&store.record_dir, 0).exists(), "{label}");
             if with_slot {
                 assert_eq!(registry.promoted("slot"), Some(0), "{label}");
             } else {
@@ -1761,7 +2382,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&store.record_dir);
         }
 
-        keeps_record("legacy-same", true, |registry| {
+        rejects_registry_ops("legacy-same", true, |registry| {
             registry.add_key_with(
                 "other",
                 None,
@@ -1770,17 +2391,17 @@ mod tests {
                 false,
             );
         });
-        keeps_record("legacy-missing", true, |registry| {
+        rejects_registry_ops("legacy-missing", true, |registry| {
             registry.add_key_with("other", None, None, None, false);
         });
-        keeps_record("legacy-wrong-type", true, |registry| {
+        rejects_registry_ops("legacy-wrong-type", true, |registry| {
             registry.add_key_with("other", None, None, None, false);
             registry.set_binary("other", "ExecutablePath", &[1, 2, 3, 4]);
         });
-        keeps_record("legacy-bad-alias", true, |registry| {
+        rejects_registry_ops("legacy-bad-alias", true, |registry| {
             registry.add_key_with("other", None, Some(r"{not-a-guid}\other.exe"), None, false);
         });
-        keeps_record("legacy-unresolved-alias", true, |registry| {
+        rejects_registry_ops("legacy-unresolved-alias", true, |registry| {
             registry.add_key_with(
                 "other",
                 None,
@@ -1815,9 +2436,291 @@ mod tests {
             ("legacy-alias-parent", format!(r"{folder}\..\other.exe")),
         ];
         for (label, path) in invalid_paths {
-            keeps_record(label, false, |registry| {
+            rejects_registry_ops(label, false, |registry| {
                 registry.add_key_with("other", None, Some(&path), None, false);
             });
         }
+    }
+
+    #[test]
+    fn unconfirmed_record_never_reverts_external_or_ambiguous_promotion() {
+        for before in [None, Some(0)] {
+            let registry = TempRegistry::new(&format!("planned-{before:?}"));
+            let dir = temp_records(&format!("planned-{before:?}"));
+            let store = test_store(&registry, dir.clone());
+            let guid = store.guid(0).unwrap();
+            registry.add_key(
+                "slot",
+                &guid_text(&guid),
+                r"C:\Program Files\Argus\argus.exe",
+                before,
+                false,
+            );
+            let value = before.map(Promoted::Value).unwrap_or(Promoted::Missing);
+            let edit = super::super::edit_before(value).unwrap();
+            store.save_recovery(0, edit).unwrap();
+            // The process dies before the promotion write is confirmed;
+            // Explorer or the user sets the same value in the meantime.
+            registry.set_promoted("slot", 1);
+            let restarted = test_store(&registry, dir.clone());
+            assert_eq!(restarted.recover(), Ok(()));
+            assert_eq!(
+                registry.promoted("slot"),
+                Some(1),
+                "an unconfirmed same-value write must stay untouched ({before:?})"
+            );
+            assert!(!record_path(&dir, 0).exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // A confirmed write still restores after a restart.
+        let registry = TempRegistry::new("confirmed-restart");
+        let dir = temp_records("confirmed-restart");
+        let store = test_store(&registry, dir.clone());
+        let guid = store.guid(0).unwrap();
+        registry.add_key(
+            "slot",
+            &guid_text(&guid),
+            r"C:\Program Files\Argus\argus.exe",
+            Some(0),
+            false,
+        );
+        let edit = super::super::edit_before(Promoted::Value(0)).unwrap();
+        store.save_recovery(0, edit).unwrap();
+        store.set_promoted(0, Promoted::Value(1)).unwrap();
+        assert_eq!(registry.promoted("slot"), Some(1));
+        let restarted = test_store(&registry, dir.clone());
+        assert_eq!(restarted.recover(), Ok(()));
+        assert_eq!(registry.promoted("slot"), Some(0));
+        assert!(!record_path(&dir, 0).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opened_key_rechecks_identity_before_any_write() {
+        let registry = TempRegistry::new("identity-recheck");
+        let dir = temp_records("identity-recheck");
+        let store = test_store(&registry, dir);
+        let guid = store.guid(0).unwrap();
+        registry.add_key(
+            "slot",
+            &guid_text(&guid),
+            r"C:\Program Files\Argus\argus.exe",
+            Some(0),
+            false,
+        );
+        assert!(store.open_matching(0, "slot", KEY_READ).is_ok());
+        registry.set_string("slot", "ExecutablePath", r"C:\Other\argus.exe");
+        assert!(store.open_matching(0, "slot", KEY_READ).is_err());
+        registry.set_string(
+            "slot",
+            "ExecutablePath",
+            r"C:\Program Files\Argus\argus.exe",
+        );
+        registry.set_string(
+            "slot",
+            "IconGuid",
+            &guid_text(&slot_guid(&store.identifier, &store.executable, 1)),
+        );
+        assert!(store.open_matching(0, "slot", KEY_READ).is_err());
+        let _ = std::fs::remove_dir_all(record_path(&store.record_dir, 0).parent().unwrap());
+    }
+
+    #[test]
+    fn key_wait_cancels_promptly_and_accepts_a_delayed_key() {
+        use std::cell::Cell;
+        let registry = TempRegistry::new("wait-cancel");
+        let dir = temp_records("wait-cancel");
+        let store = test_store(&registry, dir.clone());
+        let polls = Cell::new(0);
+        let started = Instant::now();
+        let result = store.wait_keys_checked(&[0], &|| {
+            let next = polls.get() + 1;
+            polls.set(next);
+            next <= 2
+        });
+        assert_eq!(result, Err(()));
+        assert_eq!(polls.get(), 3);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "a closed/disabled gate must cancel the key wait well before the 800 ms deadline: {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let registry = TempRegistry::new("wait-delayed");
+        let dir = temp_records("wait-delayed");
+        let store = test_store(&registry, dir.clone());
+        let guid = store.guid(0).unwrap();
+        let guid_text = guid_text(&guid);
+        let root = registry.root.clone();
+        let polls = Cell::new(0);
+        let result = store.wait_keys_checked(&[0], &|| {
+            let next = polls.get() + 1;
+            polls.set(next);
+            if next == 2 {
+                create_key_under(
+                    &root,
+                    "slot",
+                    Some(&guid_text),
+                    Some(r"C:\Program Files\Argus\argus.exe"),
+                    None,
+                    false,
+                );
+            }
+            true
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(store.find_key(0), Ok(Some("slot".into())));
+        assert_eq!(polls.get(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_key_wait_shares_one_deadline_across_all_slots() {
+        let registry = TempRegistry::new("batch-wait");
+        let dir = temp_records("batch-wait");
+        let store = test_store(&registry, dir.clone());
+        let started = Instant::now();
+        assert_eq!(store.wait_keys_checked(&[0, 3, 300], &|| true), Err(()));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(700) && elapsed < Duration::from_millis(1_400),
+            "three missing keys share one 800 ms deadline, not 3 x 800 ms: {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_recovery_skips_notification_registry_entirely() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::FAIL_OPEN.with(|fail| *fail.borrow_mut() = None);
+            }
+        }
+        let registry = TempRegistry::new("unconfirmed-skip");
+        let dir = temp_records("unconfirmed-skip");
+        let store = test_store(&registry, dir.clone());
+        let guid = store.guid(0).unwrap();
+        registry.add_key(
+            "slot",
+            &guid_text(&guid),
+            r"C:\Program Files\Argus\argus.exe",
+            Some(0),
+            false,
+        );
+        let edit = super::super::edit_before(Promoted::Value(0)).unwrap();
+        store.save_recovery(0, edit).unwrap();
+        let _clear = Clear;
+        // Block even opening the notification settings root: recovery of an
+        // unconfirmed record must not enumerate or query it at all.
+        let blocked = registry.root.clone();
+        super::FAIL_OPEN.with(|fail| *fail.borrow_mut() = Some(blocked));
+        let restarted = test_store(&registry, dir.clone());
+        assert_eq!(restarted.recover(), Ok(()));
+        assert!(!record_path(&dir, 0).exists());
+        drop(_clear);
+        assert_eq!(registry.promoted("slot"), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_adapter_remove_result_classification_keeps_unproven_icons_tracked() {
+        assert_eq!(classify_remove(false, false, None), RemoveOutcome::HostLost);
+        assert!(classify_remove(false, false, None).cleared());
+        assert_eq!(classify_remove(true, true, None), RemoveOutcome::Removed);
+        assert!(classify_remove(true, true, None).cleared());
+        assert_eq!(
+            classify_remove(true, false, Some([1, 2, 3, 4])),
+            RemoveOutcome::StillPresent
+        );
+        assert!(!classify_remove(true, false, Some([1, 2, 3, 4])).cleared());
+        assert_eq!(
+            classify_remove(true, false, None),
+            RemoveOutcome::Unconfirmed
+        );
+        assert!(
+            !classify_remove(true, false, None).cleared(),
+            "failed NIM_DELETE with no GetRect geometry is not proof of removal"
+        );
+    }
+
+    #[test]
+    fn readd_checks_gate_before_delete_after_delete_and_after_add() {
+        use std::cell::Cell;
+        let deletes = Cell::new(0);
+        let adds = Cell::new(0);
+
+        // Cancelled before the delete: neither shell call runs.
+        let allowed = Cell::new(false);
+        let outcome = run_readd(
+            &|| allowed.get(),
+            || {
+                deletes.set(deletes.get() + 1);
+                true
+            },
+            || {
+                adds.set(adds.get() + 1);
+                true
+            },
+        );
+        assert_eq!(outcome.result, Err(()));
+        assert!(!outcome.deleted && !outcome.added);
+        assert_eq!((deletes.get(), adds.get()), (0, 0));
+
+        // Cancelled during NIM_DELETE: no NIM_ADD may mount a stale icon,
+        // while the confirmed delete is reported so tracking can end cleanly.
+        let allowed = Cell::new(true);
+        let outcome = run_readd(
+            &|| allowed.get(),
+            || {
+                deletes.set(deletes.get() + 1);
+                allowed.set(false);
+                true
+            },
+            || {
+                adds.set(adds.get() + 1);
+                true
+            },
+        );
+        assert_eq!(outcome.result, Err(()));
+        assert!(outcome.deleted && !outcome.added);
+        assert_eq!((deletes.get(), adds.get()), (1, 0));
+
+        // Cancelled during NIM_ADD: the result is an error so cleanup runs.
+        let allowed = Cell::new(true);
+        let outcome = run_readd(
+            &|| allowed.get(),
+            || {
+                deletes.set(deletes.get() + 1);
+                true
+            },
+            || {
+                adds.set(adds.get() + 1);
+                allowed.set(false);
+                true
+            },
+        );
+        assert_eq!(outcome.result, Err(()));
+        assert!(outcome.deleted && outcome.added);
+        assert_eq!((deletes.get(), adds.get()), (2, 1));
+
+        // Bounded success path calls both shells in order.
+        let allowed = Cell::new(true);
+        let outcome = run_readd(
+            &|| allowed.get(),
+            || {
+                deletes.set(deletes.get() + 1);
+                true
+            },
+            || {
+                adds.set(adds.get() + 1);
+                true
+            },
+        );
+        assert_eq!(outcome.result, Ok(()));
+        assert!(outcome.deleted && outcome.added);
+        assert_eq!((deletes.get(), adds.get()), (3, 2));
     }
 }

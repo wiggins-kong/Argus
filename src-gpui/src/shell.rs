@@ -411,7 +411,7 @@ pub fn shutdown(_app: &Host) {
     unhook_foreground();
     clear_preview_painter();
     if let Some(monitor) = RUNTIME.taskbar.lock().unwrap().take() {
-        monitor.close(Duration::from_millis(200));
+        monitor.close(Duration::from_millis(800));
     }
     if let Some(worker) = RUNTIME.tray.lock().unwrap().take() {
         worker.shutdown(Duration::from_millis(100));

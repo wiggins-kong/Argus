@@ -462,6 +462,10 @@
       "fromTop": "Üst kenardan",
       "hint": "Taşımak için izleyiciyi sürükleyin; kenara ve tüm değerlerin göründüğü en uzak noktaya yapışır. Başka bir yere tıklamak da işlemi bitirir.",
       "done": "Bitti"
+    },
+    "reserve": {
+      "title": "Yer ayır",
+      "desc": "Varsayılan olarak kapalıdır. Yalnızca Windows 11'de ana ekranın yatay yerel görev çubuğunda çalışır: görev çubuğu düğmeleri kalabalıklaşıp okumalar sığmadığında, küçük bir alan açmak ve bildirim alanının düzenini değiştirmek için bildirim alanına geçici olarak saydam yer tutucu simgeleri ekler. Kapatıldığında, görev çubuğu izleyicisi kapatıldığında veya Argus'tan çıkıldığında yer tutucular kaldırılır ve yazdığı ayarlar geri yüklenir; anormal çıkıştan sonra bir sonraki başlatma bunları kurtarır. Windows 10, diğer ekranlar ve dikey görev çubukları alan ayırmaz; okumalar eskisi gibi atlanır veya “+N” olarak gösterilir."
     }
   },
   "planned": {

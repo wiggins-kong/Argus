@@ -55,17 +55,17 @@ pub(crate) use offset::{Reach, watch as watch_reach};
 
 use super::taskbar_draw::{
     Glow, Group, Layout, Look, PaintScratch, Painter, Reserve, Spot, block_of, lay_out_column,
-    lay_out_within, span_of,
+    lay_out_reserved_within, lay_out_within, span_of,
 };
 // The drawing has a `Target` of its own: what it draws into.
 use super::tray_anchor::Edge;
 use crate::settings::{TaskbarOffsets, TaskbarPlace, ValueFormat};
 use argus_view_logic::reading_card::Device;
-use argus_view_logic::taskbar_layout::Target;
+use argus_view_logic::taskbar_layout::{Fonts, Target};
 use classic::ClassicSpace;
 use flags::ShellFlags;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -175,8 +175,8 @@ pub(crate) fn cut() -> Vec<String> {
     CUT.lock().unwrap().clone()
 }
 
-/// Explicit cleanup under the experiment's hard gates; does nothing for
-/// ordinary identities.
+/// Explicit cleanup and recovery under the same gate as the taskbar reserve
+/// adapter; test instances never run it.
 pub(crate) fn cleanup_reserve(identifier: &str) {
     reserve::cleanup(identifier);
 }
@@ -262,6 +262,9 @@ struct State {
     /// Try to free a small tray segment for readings cut by crowded task
     /// buttons on the primary Windows 11 taskbar.
     reserve_space: bool,
+    /// Incremented whenever `reserve_space` changes so a fresh worker round
+    /// resets its bounded retry budget even for a quick off/on toggle.
+    reserve_epoch: u64,
     /// The family chosen for the text (`TaskbarMonitor::font`); empty for
     /// the default.
     font: String,
@@ -278,6 +281,12 @@ struct Shared {
     state: Mutex<State>,
     /// The worker's control window, `HWND` as a number; 0 until it exists.
     control: AtomicIsize,
+    /// The taskbar host HWND the promotion gate currently trusts; 0 while
+    /// absent or moving so an awaited write is cancelled.
+    reserve_host: AtomicIsize,
+    /// The reservation setting epoch bound to the current attempt; a quick
+    /// off/on changes the state epoch and invalidates the old attempt.
+    reserve_gate_epoch: AtomicU64,
     done: (Mutex<bool>, Condvar),
     /// What a test's pointer is on: test instances receive no pointer of
     /// the system's (`Monitor::test_hover`).
@@ -324,6 +333,7 @@ impl Monitor {
                 look,
                 display,
                 reserve_space,
+                reserve_epoch: 1,
                 font,
                 groups: Arc::default(),
                 format: ValueFormat::default(),
@@ -332,6 +342,8 @@ impl Monitor {
                 seek: false,
             }),
             control: AtomicIsize::new(0),
+            reserve_host: AtomicIsize::new(0),
+            reserve_gate_epoch: AtomicU64::new(0),
             done: (Mutex::new(false), Condvar::new()),
             test_hover: Mutex::new(None),
             adjust: Mutex::new(Vec::new()),
@@ -374,7 +386,25 @@ impl Monitor {
         reserve_space: bool,
         font: String,
     ) {
+        let (changed, display_changed) = {
+            let state = self.shared.state.lock().unwrap();
+            (
+                state.place != place
+                    || state.offsets != offsets
+                    || state.look != look
+                    || state.display != display
+                    || state.reserve_space != reserve_space
+                    || state.font != font,
+                state.display != display,
+            )
+        };
+        if display_changed {
+            self.shared.reserve_host.store(0, Ordering::Release);
+        }
         self.update(|state| {
+            if changed {
+                state.reserve_epoch = state.reserve_epoch.wrapping_add(1);
+            }
             state.place = place;
             state.offsets = offsets;
             state.look = look;
@@ -422,8 +452,13 @@ impl Monitor {
         if *state.groups == groups && state.format == format {
             return;
         }
+        let layout_changed =
+            state.format != format || reading_layout_changed(&state.groups, &groups);
         state.groups = Arc::new(groups);
         state.format = format;
+        if layout_changed {
+            state.reserve_epoch = state.reserve_epoch.wrapping_add(1);
+        }
         state.revision = state.revision.wrapping_add(1);
         drop(state);
         self.shared.post(CHANGED);
@@ -527,11 +562,25 @@ struct Worker {
     parts_age: Option<Duration>,
     parts_tray: parts::TrayRead,
     parts_ticket: u64,
-    /// Readings cut by the ordinary layout without own slots, from the last
-    /// full layout pass, to compare with the experimental layout.
-    plain_cut: usize,
+    /// Pre-reservation ordinary geometry, frozen while own slots exist, from
+    /// which the true no-slot baseline layout is computed with current
+    /// readings. `baseline_cut` is that baseline's cut count.
+    reserve_baseline: Option<(isize, Geometry)>,
+    baseline_cut: usize,
+    /// Preferred-side cut offered to the reservation controller this refresh.
+    reserve_cut: usize,
+    /// Whether the user's chosen position is the tray side.
+    reserve_preferred_tray: bool,
+    /// Frozen no-slot geometry reported to the reservation controller as the
+    /// actual ordinary geometry identity for same-host re-probing.
+    reserve_ordinary: Option<Geometry>,
+    /// Remaining preferred-side width that could still help the current
+    /// readings while own slots exist, from the actual layout and own room.
+    reserve_need_width: Option<i32>,
     /// Optional small tray reservation for readings cut by crowded buttons.
     spacer: reserve::Reserve,
+    /// The reservation setting epoch this worker has already applied.
+    reserve_epoch: u64,
     /// Where the log last said the monitor lies (`note_place`).
     noted: Option<String>,
     /// The monitor being moved along the taskbar, and the room its window
@@ -956,10 +1005,37 @@ fn alive(window: HWND) -> bool {
     unsafe { IsWindow(Some(window)) }.as_bool()
 }
 
+/// Whether the production promotion gate still allows the attempt bound to
+/// `bound_epoch`: the setting is on, the monitor is open and the setting has
+/// not changed since that attempt round began.
+fn reserve_gate_open(state: &State, bound_epoch: u64) -> bool {
+    !state.closed && state.reserve_space && state.reserve_epoch == bound_epoch
+}
+
+fn reserve_live(shared: &Shared) -> bool {
+    let bound = shared.reserve_gate_epoch.load(Ordering::Acquire);
+    {
+        let state = shared.state.lock().unwrap();
+        if !reserve_gate_open(&state, bound) {
+            return false;
+        }
+    }
+    let host = shared.reserve_host.load(Ordering::Acquire);
+    host != 0 && alive(HWND(host as _))
+}
+
 impl Worker {
     fn new(shared: Arc<Shared>, main: HWND, test: bool, identifier: &str) -> Self {
         let control = HWND(shared.control.load(Ordering::Acquire) as _);
-        let spacer = reserve::Reserve::production(identifier, control);
+        let reserve_epoch = shared.state.lock().unwrap().reserve_epoch;
+        shared
+            .reserve_gate_epoch
+            .store(reserve_epoch, Ordering::Release);
+        let gate = {
+            let shared = shared.clone();
+            Arc::new(move || reserve_live(&shared)) as reserve::Live
+        };
+        let spacer = reserve::Reserve::production(identifier, control, gate);
         Self {
             shared,
             main,
@@ -988,8 +1064,14 @@ impl Worker {
             parts_age: None,
             parts_tray: parts::TrayRead::default(),
             parts_ticket: 0,
-            plain_cut: 0,
+            reserve_baseline: None,
+            baseline_cut: 0,
+            reserve_cut: 0,
+            reserve_preferred_tray: true,
+            reserve_ordinary: None,
+            reserve_need_width: None,
             spacer,
+            reserve_epoch,
             noted: None,
             adjusting: None,
             pressed_adjusting: false,
@@ -1000,7 +1082,7 @@ impl Worker {
             reserve_dirty_until: None,
             last_layout_at: None,
             last_geometry: None,
-            layout_slots: [None; reserve::MAX_SLOTS as usize],
+            layout_slots: Vec::new(),
             last_shown: None,
             sought: Sought::default(),
             failed: false,
@@ -1319,17 +1401,19 @@ impl Worker {
     /// Takes the monitor's window off the taskbar and gives the task buttons
     /// back their width.
     fn detach(&mut self) {
+        self.shared.reserve_host.store(0, Ordering::Release);
         self.hide();
         self.parts.rest();
         self.parts_age = None;
         self.parts_tray = parts::TrayRead::default();
         self.parts_ticket = 0;
-        self.plain_cut = 0;
+        self.reserve_baseline = None;
+        self.baseline_cut = 0;
+        self.reserve_cut = 0;
+        self.reserve_ordinary = None;
+        self.reserve_need_width = None;
         self.spacer.release();
-        if self.spacer.needs_refresh() {
-            let ticket = self.parts.refresh();
-            self.spacer.refresh_requested(ticket);
-        }
+        self.request_reserve_refresh();
         self.classic = ClassicSpace::default();
         self.painter = None;
         self.noted = None;
@@ -1367,8 +1451,11 @@ impl Worker {
         self.reserve_dirty_until = None;
         self.last_layout_at = None;
         self.last_geometry = None;
-        self.layout_slots = [None; reserve::MAX_SLOTS as usize];
-        self.plain_cut = 0;
+        self.layout_slots = Vec::new();
+        self.baseline_cut = 0;
+        self.reserve_cut = 0;
+        self.reserve_ordinary = None;
+        self.reserve_need_width = None;
         self.hover = false;
         self.tracking = false;
         self.resting = false;
@@ -1572,11 +1659,49 @@ impl Worker {
         }
     }
 
+    fn sync_reserve_epoch(&mut self, now: Instant) {
+        let epoch = self.shared.state.lock().unwrap().reserve_epoch;
+        if epoch != self.reserve_epoch {
+            self.reserve_epoch = epoch;
+            self.shared
+                .reserve_gate_epoch
+                .store(epoch, Ordering::Release);
+            self.spacer.reconfigure(now);
+        }
+    }
+
+    /// Captures the ordinary geometry before any own slot exists and keeps it
+    /// frozen while slots are live, so benefit is measured against a real
+    /// no-slot baseline rather than against a state that already includes the
+    /// placeholder's own layout impact.
+    fn sync_baseline(&mut self, host: HWND, normal: &Geometry) -> Geometry {
+        let host_id = host.0 as isize;
+        if !self.spacer.holds_slots() {
+            self.reserve_baseline = Some((host_id, normal.clone()));
+            return normal.clone();
+        }
+        match self.reserve_baseline.as_ref() {
+            Some((stored, geometry))
+                if *stored == host_id
+                    && geometry.bar == normal.bar
+                    && geometry.scale == normal.scale
+                    && geometry.windows11 == normal.windows11
+                    && geometry.centred == normal.centred
+                    && geometry.classic_buttons.is_none()
+                    && normal.classic_buttons.is_none() =>
+            {
+                geometry.clone()
+            }
+            _ => normal.clone(),
+        }
+    }
+
     /// Lays the monitor out, places it and draws it as the state, the
     /// taskbar and the pointer now are.
     fn refresh(&mut self, wake: Wake) {
         let now = Instant::now();
         let locale_tag = argus_core::i18n::locale().tag();
+        self.sync_reserve_epoch(now);
         self.sought.woken(wake, &self.shared);
         if wake == Wake::Timer {
             let state_guard = self.shared.state.lock().unwrap();
@@ -1584,6 +1709,7 @@ impl Worker {
                 return;
             }
             let reserve_space = state_guard.reserve_space;
+            let place = state_guard.place;
             let same_revision = self.applied_revision == Some(state_guard.revision)
                 && !state_guard.groups.is_empty();
             drop(state_guard);
@@ -1600,9 +1726,15 @@ impl Worker {
                 && let Some(bar) = rect_of(host_hwnd)
             {
                 let scale = unsafe { GetDpiForWindow(host_hwnd) }.max(96) as f32 / 96.;
+                self.shared
+                    .reserve_host
+                    .store(host_hwnd.0 as isize, Ordering::Release);
                 // `geometry` starts as the ordinary layout's geometry;
                 // `layout` is the geometry actually last drawn.
                 let normal_geometry = self.geometry(host_hwnd, bar, scale, stand_in, primary);
+                let baseline_geometry = self.sync_baseline(host_hwnd, &normal_geometry);
+                self.reserve_ordinary = Some(baseline_geometry);
+                self.reserve_preferred_tray = place == TaskbarPlace::Tray;
                 let reserve_obs = self.reserve_observation(
                     host_hwnd,
                     bar,
@@ -1613,14 +1745,14 @@ impl Worker {
                 );
                 let prepared = self.spacer.prepare_layout(&reserve_obs);
                 let layout_slots = prepared.slots;
-                let geometry = if layout_slots.iter().any(Option::is_some) {
+                let geometry = if !layout_slots.is_empty() {
                     Geometry {
-                        own_slots: layout_slots,
+                        own_slots: prepared.usable,
                         parts: Some(prepared.parts),
-                        ..normal_geometry
+                        ..normal_geometry.clone()
                     }
                 } else {
-                    normal_geometry
+                    normal_geometry.clone()
                 };
                 let reserve_settled = match self.reserve_dirty_until {
                     None => true,
@@ -1656,7 +1788,7 @@ impl Worker {
                         }
                     }
                     self.shown(self.readings_rect(window));
-                    let cut = self.layout.cut.len();
+                    let cut = self.reserve_cut;
                     let monitor = rect_of(window);
                     self.observe_reserve(
                         host_hwnd,
@@ -1664,9 +1796,11 @@ impl Worker {
                         scale,
                         &normal_geometry,
                         cut,
-                        self.plain_cut,
+                        self.baseline_cut,
                         monitor,
                         reserve_space,
+                        !self.layout_slots.is_empty(),
+                        self.reserve_need_width,
                         now,
                     );
                     return;
@@ -1692,6 +1826,9 @@ impl Worker {
         let Some(bar) = rect_of(host) else {
             return;
         };
+        self.shared
+            .reserve_host
+            .store(host.0 as isize, Ordering::Release);
         let (width, height) = (bar[2] - bar[0], bar[3] - bar[1]);
         if state.groups.is_empty() || width <= 0 || height <= 0 {
             self.detach();
@@ -1725,6 +1862,9 @@ impl Worker {
         let stand_in = self.host.as_ref().is_some_and(|host| host.stand_in);
         let primary = self.host.as_ref().is_none_or(|host| host.primary);
         let normal_geometry = self.geometry(host, bar, scale, stand_in, primary);
+        let baseline_geometry = self.sync_baseline(host, &normal_geometry);
+        self.reserve_ordinary = Some(baseline_geometry.clone());
+        self.reserve_preferred_tray = state.place == TaskbarPlace::Tray;
         let Some(painter) = &self.painter else {
             return;
         };
@@ -1732,15 +1872,15 @@ impl Worker {
             self.reserve_observation(host, bar, scale, &normal_geometry, state.reserve_space, now);
         let prepared = self.spacer.prepare_layout(&reserve_obs);
         let offered_slots = prepared.slots;
-        let has_slots = offered_slots.iter().any(Option::is_some);
+        let has_slots = !offered_slots.is_empty();
         let candidate_geometry = if has_slots {
             Geometry {
-                own_slots: offered_slots,
+                own_slots: prepared.usable,
                 parts: Some(prepared.parts),
-                ..normal_geometry
+                ..normal_geometry.clone()
             }
         } else {
-            normal_geometry
+            normal_geometry.clone()
         };
         let all_cut = state
             .groups
@@ -1765,6 +1905,25 @@ impl Worker {
             (Some(Some(side)), Some(moved)) => state.offsets.with(side, moved.offset),
             _ => state.offsets,
         };
+        let own_width = own_room_width(&candidate_geometry, state.place);
+        let reserve_need_width = if let Some(own_width) = own_width {
+            reserve_need_width(
+                &state.groups,
+                height,
+                scale,
+                look,
+                painter,
+                format,
+                now,
+                &self.reserve,
+                own_width,
+                state.place,
+                offsets,
+            )
+        } else {
+            None
+        };
+        self.reserve_need_width = reserve_need_width;
         // The ordinary result always uses the complete normal geometry,
         // protecting every tray control including our placeholders.
         let plain_found = if has_slots {
@@ -1821,15 +1980,15 @@ impl Worker {
                 &mut fit,
             )
         };
-        let candidate_found = if has_slots {
+        // The candidate is judged only on the user's chosen side: the
+        // alternate side's fallback layout is never a reserve benefit.
+        let candidate_preferred = if has_slots {
             let reserve = &mut self.reserve;
             let classic = &mut self.classic;
             let mut fit = |length| {
-                fit_layout(
+                fit_reserved_layout(
                     &state.groups,
-                    width,
                     height,
-                    vertical,
                     scale,
                     look,
                     painter,
@@ -1839,7 +1998,7 @@ impl Worker {
                     length,
                 )
             };
-            place_in_rooms(
+            place_in_own_room(
                 &candidate_geometry,
                 state.place,
                 offsets,
@@ -1854,25 +2013,121 @@ impl Worker {
         let plain_cut = plain_found
             .as_ref()
             .map_or(all_cut, |(placed, _)| placed.layout.cut.len());
-        // Only a real, strictly better renderable candidate is drawn; a
-        // missing or gainless candidate draws the ordinary result this frame.
-        let use_candidate = candidate_better(
-            has_slots,
-            has_slots.then(|| {
-                candidate_found
-                    .as_ref()
-                    .map_or(all_cut, |(placed, _)| placed.layout.cut.len())
-            }),
-            plain_cut,
-        );
-        let (found, geometry, layout_slots) = if use_candidate {
-            (candidate_found, candidate_geometry, offered_slots)
-        } else {
-            (
-                plain_found,
-                normal_geometry,
-                [None; reserve::MAX_SLOTS as usize],
+        // The true no-slot baseline on the preferred side: the ordinary
+        // geometry captured before own placeholders existed, laid out with
+        // the same current readings. The alternate side's room never lowers
+        // the baseline the placeholders must improve on.
+        let baseline_cut = if state.reserve_space || self.spacer.holds_slots() {
+            let mut base_reserve = self.reserve.clone();
+            let mut base_classic = ClassicSpace::default();
+            let mut fit = |length| {
+                fit_layout(
+                    &state.groups,
+                    width,
+                    height,
+                    vertical,
+                    scale,
+                    look,
+                    painter,
+                    format,
+                    now,
+                    &mut base_reserve,
+                    length,
+                )
+            };
+            place_in_side(
+                &baseline_geometry,
+                state.place,
+                offsets,
+                &mut base_classic,
+                &pixels,
+                &along,
+                &mut fit,
             )
+            .as_ref()
+            .map_or(all_cut, |(placed, _)| placed.layout.cut.len())
+        } else {
+            plain_cut
+        };
+        let candidate_cut = candidate_preferred
+            .as_ref()
+            .map(|(placed, _)| placed.layout.cut.len());
+        // The current ordinary preferred-side room with the slot rectangles
+        // protected: an equal or better ordinary result wins over the own
+        // block, while the alternate side still never takes part.
+        let current_ordinary_cut = if has_slots {
+            let mut current_reserve = self.reserve.clone();
+            let mut current_classic = ClassicSpace::default();
+            let mut fit = |length| {
+                fit_layout(
+                    &state.groups,
+                    width,
+                    height,
+                    vertical,
+                    scale,
+                    look,
+                    painter,
+                    format,
+                    now,
+                    &mut current_reserve,
+                    length,
+                )
+            };
+            place_in_side(
+                &normal_geometry,
+                state.place,
+                offsets,
+                &mut current_classic,
+                &pixels,
+                &along,
+                &mut fit,
+            )
+            .as_ref()
+            .map_or(all_cut, |(placed, _)| placed.layout.cut.len())
+        } else {
+            plain_cut
+        };
+        // Only a real, strictly better renderable candidate on the chosen
+        // side that actually uses an own-slot room and also strictly beats
+        // the current ordinary preferred-side room is drawn; a missing,
+        // gainless, tie, or ordinary-room recovery candidate draws the
+        // ordinary result this frame. Natural recovery after apps close is
+        // never attributed to placeholders.
+        let candidate_uses_own = candidate_preferred
+            .as_ref()
+            .is_some_and(|(_, room)| own_room_active(&candidate_geometry, state.place, room));
+        let use_candidate = reserve_candidate_better(
+            has_slots,
+            candidate_cut,
+            candidate_uses_own,
+            baseline_cut,
+            current_ordinary_cut,
+        );
+        if has_slots {
+            self.spacer.note_layout(
+                offered_slots.len(),
+                own_width,
+                reserve_need_width,
+                baseline_cut,
+                current_ordinary_cut,
+                candidate_cut,
+                candidate_uses_own,
+                use_candidate,
+            );
+        }
+        self.reserve_cut = if has_slots {
+            if use_candidate {
+                candidate_cut.unwrap_or(all_cut)
+            } else {
+                candidate_cut.unwrap_or(all_cut).min(current_ordinary_cut)
+            }
+        } else {
+            baseline_cut
+        };
+        let (found, geometry, layout_slots) = if use_candidate {
+            (candidate_preferred, candidate_geometry, offered_slots)
+        } else {
+            (plain_found, normal_geometry.clone(), Vec::new())
         };
         // How far the monitor may go, while the settings page asks or
         // while it is being moved: the length of all the readings, laid
@@ -1917,6 +2172,19 @@ impl Worker {
         } else {
             let reserve = &mut self.reserve;
             let mut fit = |length| {
+                if use_candidate {
+                    return fit_reserved_layout(
+                        &state.groups,
+                        height,
+                        scale,
+                        look,
+                        painter,
+                        format,
+                        now,
+                        reserve,
+                        length,
+                    );
+                }
                 fit_layout(
                     &state.groups,
                     width,
@@ -1972,26 +2240,30 @@ impl Worker {
                 .map(|cell| cell.key.clone())
                 .collect::<Vec<_>>();
             let cut = all.len();
-            self.plain_cut = plain_cut;
+            self.baseline_cut = baseline_cut;
+            self.reserve_cut = cut;
             self.set_cut(&all);
-            let monitor = self.window.and_then(rect_of);
+            let ordinary = self.reserve_ordinary.take();
+            self.hide();
+            self.reserve_ordinary = ordinary;
             self.observe_reserve(
                 host,
                 bar,
                 scale,
                 &normal_geometry,
                 cut,
-                plain_cut,
-                monitor,
+                baseline_cut,
+                None,
                 state.reserve_space,
+                false,
+                reserve_need_width,
                 now,
             );
-            self.hide();
             self.note_place(&geometry, state.place, None);
             return;
         };
         let at_end = room.at_end;
-        self.plain_cut = plain_cut;
+        self.baseline_cut = baseline_cut;
         self.note_place(&geometry, state.place, Some(at_end));
         self.set_cut(&layout.cut);
         let Some(window) = self.attach(host) else {
@@ -2071,8 +2343,8 @@ impl Worker {
             } else {
                 SET_WINDOW_POS_FLAGS(0)
             };
-            unsafe {
-                let _ = SetWindowPos(
+            let positioned = unsafe {
+                SetWindowPos(
                     window,
                     Some(HWND_TOP),
                     x,
@@ -2080,7 +2352,12 @@ impl Worker {
                     width,
                     height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW | flags,
-                );
+                )
+                .is_ok()
+            };
+            if use_candidate && !positioned {
+                self.hide();
+                return;
             }
             self.placed = Some(placed);
         }
@@ -2089,17 +2366,18 @@ impl Worker {
             self.draw(window, scale);
         }
         self.shown(self.readings_rect(window));
-        let cut = self.layout.cut.len();
         let monitor = rect_of(window);
         self.observe_reserve(
             host,
             bar,
             scale,
             &normal_geometry,
-            cut,
-            plain_cut,
+            self.reserve_cut,
+            baseline_cut,
             monitor,
             state.reserve_space,
+            use_candidate,
+            reserve_need_width,
             now,
         );
     }
@@ -2133,8 +2411,12 @@ impl Worker {
             fresh_age: self.parts_age,
             bar,
             parts: geometry.parts.unwrap_or_default(),
+            own_used: false,
             cut: 0,
             plain_cut: 0,
+            preferred_tray: self.reserve_preferred_tray,
+            need_width: None,
+            ordinary: self.reserve_ordinary.clone(),
             monitor: self.window.and_then(rect_of),
             display: display_rect(host).unwrap_or_default(),
             now,
@@ -2156,18 +2438,32 @@ impl Worker {
         plain_cut: usize,
         monitor: Option<[i32; 4]>,
         enabled: bool,
+        own_used: bool,
+        need_width: Option<i32>,
         now: Instant,
     ) {
         if !enabled && !self.spacer.active() {
             return;
         }
         let mut obs = self.reserve_observation(host, bar, scale, geometry, enabled, now);
+        obs.own_used = own_used;
         obs.cut = cut;
         obs.plain_cut = plain_cut;
+        obs.need_width = need_width;
         obs.monitor = monitor;
         self.spacer.observe(obs);
-        if self.spacer.needs_refresh() {
-            let ticket = self.parts.refresh();
+        self.request_reserve_refresh();
+    }
+
+    /// A placeholder change gets an immediate fresh enumeration; pending
+    /// leaf and oscillating-geometry confirmations are paced on the Reader's
+    /// scheduled poll instead of multiplying UIA retries.
+    fn request_reserve_refresh(&mut self) {
+        if let Some(kind) = self.spacer.refresh_request() {
+            let ticket = match kind {
+                reserve::RefreshKind::Immediate => self.parts.refresh(),
+                reserve::RefreshKind::Paced => self.parts.refresh_paced(),
+            };
             self.spacer.refresh_requested(ticket);
         }
     }
@@ -2224,6 +2520,10 @@ impl Worker {
             .present(window, &self.candidate, size[0], size[1], at)
         {
             std::mem::swap(&mut self.image, &mut self.candidate);
+            if !self.layout_slots.is_empty() {
+                self.spacer
+                    .note_presented(size, unsafe { IsWindowVisible(window) }.as_bool());
+            }
             true
         } else {
             if !std::mem::replace(&mut self.failed, true) {
@@ -2234,7 +2534,7 @@ impl Worker {
     }
 
     fn redraw(&mut self) {
-        if self.layout_slots.iter().any(Option::is_some) {
+        if !self.layout_slots.is_empty() {
             let Some((host, stand_in, primary, bar)) = self
                 .host
                 .as_ref()
@@ -2254,9 +2554,9 @@ impl Worker {
                 self.reserve_observation(host, bar, scale, &geometry, enabled, Instant::now());
             let prepared = self.spacer.prepare_layout(&obs);
             let slots = prepared.slots;
-            let current = if slots.iter().any(Option::is_some) {
+            let current = if !slots.is_empty() {
                 Geometry {
-                    own_slots: slots,
+                    own_slots: prepared.usable,
                     parts: Some(prepared.parts),
                     ..geometry
                 }
@@ -2763,7 +3063,7 @@ impl LayeredSurface {
 }
 
 /// The taskbar's layout, as far as the monitor's place depends on it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Geometry {
     /// The taskbar, screen pixels.
     pub bar: [i32; 4],
@@ -2795,7 +3095,7 @@ pub(crate) struct Geometry {
     /// Where those lie, once read (`parts`).
     pub parts: Option<parts::Parts>,
     /// Confirmed visible own-GUID slots that may extend the tray-side room.
-    pub own_slots: reserve::SlotRects,
+    pub own_slots: Vec<[i32; 4]>,
 }
 
 impl Geometry {
@@ -2868,7 +3168,7 @@ impl Geometry {
             scale,
             content,
             parts: None,
-            own_slots: [None; reserve::MAX_SLOTS as usize],
+            own_slots: Vec::new(),
         }
     }
 
@@ -3016,10 +3316,71 @@ fn rect_overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
-/// The tray-side room's end extended over a contiguous chain of confirmed
-/// own-GUID visible slots that starts at the tray edge on the primary
-/// Windows 11 horizontal taskbar. A gap, overlap or a system part in the
-/// way refuses the extension.
+/// Whether `room` is formed or extended by the confirmed own slots rather
+/// than being an ordinary same-side room that merely grew after other apps
+/// closed or task buttons reflowed. Only own-slot rooms count as a reserve
+/// gain; natural ordinary recovery is never attributed to placeholders.
+fn own_room_active(geometry: &Geometry, place: TaskbarPlace, room: &Room) -> bool {
+    let mut slots: Vec<[i32; 4]> = geometry
+        .own_slots
+        .iter()
+        .filter(|rect| inside_rect(**rect, geometry.bar))
+        .copied()
+        .collect();
+    if slots.is_empty() || !room.at_end {
+        return false;
+    }
+    slots.sort_by_key(|rect| rect[0]);
+    let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
+        return false;
+    };
+    if room.start == first[0] && room.end == last[2] {
+        return true;
+    }
+    let mut plain = geometry.clone();
+    plain.own_slots = Vec::new();
+    rooms(&plain, place)
+        .into_iter()
+        .filter(|base| base.side() == place)
+        .any(|base| base.start == room.start && base.end < room.end)
+}
+
+/// Width along the taskbar of the preferred-side room actually formed or
+/// extended by own slots; falls back to the confirmed slot span when no
+/// active own room can be identified. Used only to plan further batches.
+fn own_room_width(geometry: &Geometry, place: TaskbarPlace) -> Option<i32> {
+    if geometry.own_slots.is_empty() {
+        return None;
+    }
+    let room = rooms(geometry, place)
+        .into_iter()
+        .filter(|room| room.side() == place)
+        .filter(|room| own_room_active(geometry, place, room))
+        .map(|room| room.end - room.start)
+        .filter(|width| *width > 0)
+        .max();
+    if room.is_some() {
+        return room;
+    }
+    let mut rects = geometry
+        .own_slots
+        .iter()
+        .filter(|rect| inside_rect(**rect, geometry.bar));
+    let first = rects.next()?;
+    let (mut start, mut end) = (first[0], first[2]);
+    for rect in rects {
+        start = start.min(rect[0]);
+        end = end.max(rect[2]);
+    }
+    (end > start).then_some(end - start)
+}
+
+/// Extends the ordinary tray-side room over a contiguous chain of confirmed
+/// own-GUID visible slots that starts at the tray window edge on the primary
+/// Windows 11 horizontal taskbar (the placeholders then lie before the first
+/// protected tray control). A gap, overlap or a system part in the way
+/// refuses the extension; a chain inside the notification area is handled by
+/// [`own_block_room`] instead.
 fn own_slot_extension(geometry: &Geometry, tray_end: i32, gap: i32) -> Option<i32> {
     if geometry.vertical() || !geometry.windows11 {
         return None;
@@ -3028,16 +3389,9 @@ fn own_slot_extension(geometry: &Geometry, tray_end: i32, gap: i32) -> Option<i3
     let from = geometry.bar[0];
     let mut slots: Vec<[i32; 4]> = geometry
         .own_slots
-        .into_iter()
-        .flatten()
-        .filter(|rect| {
-            rect[2] > rect[0]
-                && rect[3] > rect[1]
-                && rect[0] >= geometry.bar[0]
-                && rect[1] >= geometry.bar[1]
-                && rect[2] <= geometry.bar[2]
-                && rect[3] <= geometry.bar[3]
-        })
+        .iter()
+        .filter(|rect| inside_rect(**rect, geometry.bar))
+        .copied()
         .collect();
     if slots.is_empty() {
         return None;
@@ -3068,10 +3422,112 @@ fn own_slot_extension(geometry: &Geometry, tray_end: i32, gap: i32) -> Option<i3
     (end > tray_end).then_some(end)
 }
 
+/// A contiguous chain of confirmed own-GUID visible slots inside the
+/// notification area (for example after the show-hidden-icons button). The
+/// monitor may cover only that chain; ordinary free rooms stay separate.
+fn own_block_room(geometry: &Geometry) -> Option<Room> {
+    if geometry.vertical() || !geometry.windows11 {
+        return None;
+    }
+    let parts = geometry.parts?;
+    let protected = parts.tray?;
+    let bar = geometry.bar;
+    let mut slots: Vec<[i32; 4]> = geometry
+        .own_slots
+        .iter()
+        .filter(|rect| inside_rect(**rect, bar))
+        .copied()
+        .collect();
+    if slots.is_empty() {
+        return None;
+    }
+    slots.sort_by_key(|rect| rect[0]);
+    // Slots left of the notification area are already part of the ordinary
+    // free room; only a chain inside the protected span needs its own room.
+    if slots[0][0] <= protected[0] {
+        return None;
+    }
+    if slots
+        .windows(2)
+        .any(|pair| pair[1][0] < pair[0][2] || pair[1][0] > pair[0][2] + 1)
+    {
+        return None;
+    }
+    if [parts.buttons, parts.start, parts.widgets]
+        .into_iter()
+        .flatten()
+        .any(|system| slots.iter().any(|slot| rect_overlaps(*slot, system)))
+    {
+        return None;
+    }
+    let last = slots.last()?;
+    Some(Room {
+        start: slots[0][0],
+        end: last[2],
+        at_end: true,
+        narrows: false,
+    })
+}
+
+fn inside_rect(rect: [i32; 4], bar: [i32; 4]) -> bool {
+    rect[2] > rect[0]
+        && rect[3] > rect[1]
+        && rect[0] >= bar[0]
+        && rect[1] >= bar[1]
+        && rect[2] <= bar[2]
+        && rect[3] <= bar[3]
+}
+
+fn with_own_room(mut rooms: Vec<Room>, own: Option<Room>, place: TaskbarPlace) -> Vec<Room> {
+    if let Some(own) = own {
+        if place == TaskbarPlace::Tray {
+            rooms.insert(0, own);
+        } else {
+            rooms.push(own);
+        }
+    }
+    rooms
+}
+
+/// Only a present candidate on the chosen side that actually uses an
+/// own-slot room, strictly beats the frozen no-slot baseline and also
+/// strictly beats the current ordinary preferred-side room is drawn.
+/// Equal or better current ordinary readings win and the slots clean up.
+fn reserve_candidate_better(
+    has_slots: bool,
+    candidate_cut: Option<usize>,
+    candidate_uses_own: bool,
+    baseline_cut: usize,
+    current_ordinary_cut: usize,
+) -> bool {
+    candidate_uses_own
+        && candidate_better(has_slots, candidate_cut, baseline_cut)
+        && candidate_cut.is_some_and(|cut| cut < current_ordinary_cut)
+}
+
 /// Only a present candidate that actually cuts fewer readings than the
 /// ordinary result is drawn; gainless or failed candidates never replace it.
 fn candidate_better(has_slots: bool, candidate_cut: Option<usize>, plain_cut: usize) -> bool {
     has_slots && candidate_cut.is_some_and(|cut| cut < plain_cut)
+}
+
+/// Whether two reading sets differ in fields that affect layout widths;
+/// changing values, levels or curve history alone leaves the structure and
+/// demand recomputation to the live plan.
+fn reading_layout_changed(old: &[Group], new: &[Group]) -> bool {
+    old.len() != new.len()
+        || old.iter().zip(new).any(|(old, new)| {
+            old.tone != new.tone
+                || old.cells.len() != new.cells.len()
+                || old.cells.iter().zip(&new.cells).any(|(old, new)| {
+                    old.label != new.label
+                        || old.name != new.name
+                        || old.run != new.run
+                        || old.key != new.key
+                        || old.widest != new.widest
+                        || old.quiet != new.quiet
+                })
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3082,7 +3538,7 @@ fn fit_layout(
     vertical: bool,
     scale: f32,
     look: Look,
-    painter: &Painter,
+    fonts: &impl Fonts,
     format: ValueFormat,
     now: Instant,
     reserve: &mut WidthReserve,
@@ -3093,11 +3549,64 @@ fn fit_layout(
     }
     let reserve = Some((reserve.for_format(format), now));
     let layout = if vertical {
-        lay_out_column(groups, width, scale, look, painter, reserve, length)
+        lay_out_column(groups, width, scale, look, fonts, reserve, length)
     } else {
-        lay_out_within(groups, height, scale, look, painter, reserve, length)
+        lay_out_within(groups, height, scale, look, fonts, reserve, length)
     };
     (layout.width > 0 && layout.height > 0).then_some(layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_reserved_layout(
+    groups: &[Group],
+    height: i32,
+    scale: f32,
+    look: Look,
+    fonts: &impl Fonts,
+    format: ValueFormat,
+    now: Instant,
+    reserve: &mut WidthReserve,
+    length: i32,
+) -> Option<Layout> {
+    if length <= 0 {
+        return None;
+    }
+    let reserve = Some((reserve.for_format(format), now));
+    let layout = lay_out_reserved_within(groups, height, scale, look, fonts, reserve, length);
+    (layout.width > 0 && layout.height > 0).then_some(layout)
+}
+
+/// Remaining room width needed to fit all current readings at the user's
+/// offset: positive needs more slots, negative means the own room is wider
+/// than the natural full layout plus its offset (and slots can be shed).
+#[allow(clippy::too_many_arguments)]
+fn reserve_need_width(
+    groups: &[Group],
+    height: i32,
+    scale: f32,
+    look: Look,
+    fonts: &impl Fonts,
+    format: ValueFormat,
+    now: Instant,
+    base_reserve: &WidthReserve,
+    own_width: i32,
+    place: TaskbarPlace,
+    offsets: TaskbarOffsets,
+) -> Option<i32> {
+    let mut full_reserve = base_reserve.clone();
+    let full = fit_reserved_layout(
+        groups,
+        height,
+        scale,
+        look,
+        fonts,
+        format,
+        now,
+        &mut full_reserve,
+        i32::MAX,
+    )?;
+    let offset = (f32::from(offsets.of(place)) * scale).round() as i32;
+    Some(full.width.saturating_add(offset).saturating_sub(own_width))
 }
 
 /// Picks the first room in the original preference/fallback order that holds
@@ -3111,30 +3620,98 @@ fn place_in_rooms(
     along: &impl Fn(&Layout) -> i32,
     fit: &mut impl FnMut(i32) -> Option<Layout>,
 ) -> Option<(offset::Placed, Room)> {
-    rooms(geometry, place).into_iter().find_map(|room| {
-        let offset = pixels(offsets.of(room.side()));
-        if room.narrows
-            && let Some(buttons) = geometry.classic_buttons
-        {
-            let placed = classic.place(buttons, geometry, room, offset, &mut *fit)?;
-            return Some((placed, room));
-        }
-        let length = room.end - room.start;
-        let (layout, offset) = offset::reach(length, offset, &mut *fit, offset::counted)?;
-        // Free space: the classic buttons, narrowed for another room before,
-        // get their length back.
-        classic.clear();
-        let at = room.at(along(&layout), offset);
-        Some((
-            offset::Placed {
-                layout,
-                at,
-                length,
-                offset,
-            },
-            room,
-        ))
+    rooms(geometry, place)
+        .into_iter()
+        .find_map(|room| place_in_room(geometry, room, offsets, classic, pixels, along, fit))
+}
+
+fn place_in_room(
+    geometry: &Geometry,
+    room: Room,
+    offsets: TaskbarOffsets,
+    classic: &mut ClassicSpace,
+    pixels: &impl Fn(u16) -> i32,
+    along: &impl Fn(&Layout) -> i32,
+    fit: &mut impl FnMut(i32) -> Option<Layout>,
+) -> Option<(offset::Placed, Room)> {
+    let offset = pixels(offsets.of(room.side()));
+    if room.narrows
+        && let Some(buttons) = geometry.classic_buttons
+    {
+        let placed = classic.place(buttons, geometry, room, offset, &mut *fit)?;
+        return Some((placed, room));
+    }
+    let length = room.end - room.start;
+    let (layout, offset) = offset::reach(length, offset, &mut *fit, offset::counted)?;
+    // Free space: the classic buttons, narrowed for another room before,
+    // get their length back.
+    classic.clear();
+    let at = room.at(along(&layout), offset);
+    Some((
+        offset::Placed {
+            layout,
+            at,
+            length,
+            offset,
+        },
+        room,
+    ))
+}
+
+/// The room on the side the user chose that shows the most readings. All
+/// preferred-side rooms (including a confirmed own block) are compared by
+/// their cut count and ties keep the original room order; the alternate side
+/// is never considered, so its layout can neither lower the baseline nor
+/// suppress a preferred-side gain.
+fn place_in_side(
+    geometry: &Geometry,
+    place: TaskbarPlace,
+    offsets: TaskbarOffsets,
+    classic: &mut ClassicSpace,
+    pixels: &impl Fn(u16) -> i32,
+    along: &impl Fn(&Layout) -> i32,
+    fit: &mut impl FnMut(i32) -> Option<Layout>,
+) -> Option<(offset::Placed, Room)> {
+    best_side_room(geometry, place, |room| {
+        place_in_room(geometry, room, offsets, classic, pixels, along, fit)
     })
+}
+
+fn place_in_own_room(
+    geometry: &Geometry,
+    place: TaskbarPlace,
+    offsets: TaskbarOffsets,
+    classic: &mut ClassicSpace,
+    pixels: &impl Fn(u16) -> i32,
+    along: &impl Fn(&Layout) -> i32,
+    fit: &mut impl FnMut(i32) -> Option<Layout>,
+) -> Option<(offset::Placed, Room)> {
+    best_side_room(geometry, place, |room| {
+        if !own_room_active(geometry, place, &room) {
+            return None;
+        }
+        place_in_room(geometry, room, offsets, classic, pixels, along, fit)
+    })
+}
+
+fn best_side_room(
+    geometry: &Geometry,
+    place: TaskbarPlace,
+    mut fit_room: impl FnMut(Room) -> Option<(offset::Placed, Room)>,
+) -> Option<(offset::Placed, Room)> {
+    let mut best: Option<(offset::Placed, Room, usize)> = None;
+    for room in rooms(geometry, place)
+        .into_iter()
+        .filter(|room| room.side() == place)
+    {
+        if let Some((placed, room)) = fit_room(room) {
+            let cut = placed.layout.cut.len();
+            if best.as_ref().is_none_or(|(_, _, best)| cut < *best) {
+                best = Some((placed, room, cut));
+            }
+        }
+    }
+    best.map(|(placed, room, _)| (placed, room))
 }
 
 /// The rooms along the taskbar the monitor may take, in the order tried,
@@ -3179,7 +3756,9 @@ pub(crate) fn rooms(geometry: &Geometry, place: TaskbarPlace) -> Vec<Room> {
             ends - from - gap
         },
     );
-    let own_end = own_slot_extension(geometry, tray, gap);
+    let tray_end = tray;
+    let own_end = own_slot_extension(geometry, tray_end, gap);
+    let own_room = own_block_room(geometry);
     // The widgets button: the weather beside it along a horizontal
     // taskbar, a button high down a vertical one; at the start of a
     // centred taskbar, by the tray otherwise.
@@ -3226,7 +3805,7 @@ pub(crate) fn rooms(geometry: &Geometry, place: TaskbarPlace) -> Vec<Room> {
             by_tray.end = end;
         }
         if !(classic && place == TaskbarPlace::Start) {
-            return vec![by_tray];
+            return with_own_room(vec![by_tray], own_room, place);
         }
         let leading = geometry.leading.map(along);
         let before_start = start
@@ -3241,12 +3820,16 @@ pub(crate) fn rooms(geometry: &Geometry, place: TaskbarPlace) -> Vec<Room> {
         // buttons giving up their start. Only this one is tried: by the
         // tray, they would give up as much.
         let Some(before_start) = before_start else {
-            return vec![Room {
-                at_end: false,
-                ..by_tray
-            }];
+            return with_own_room(
+                vec![Room {
+                    at_end: false,
+                    ..by_tray
+                }],
+                own_room,
+                place,
+            );
         };
-        return vec![before_start, by_tray];
+        return with_own_room(vec![before_start, by_tray], own_room, place);
     }
     let mut before = Room {
         start: gap + widgets,
@@ -3280,9 +3863,9 @@ pub(crate) fn rooms(geometry: &Geometry, place: TaskbarPlace) -> Vec<Room> {
         after.end = end;
     }
     if place == TaskbarPlace::Start {
-        vec![before, after]
+        with_own_room(vec![before, after], own_room, place)
     } else {
-        vec![after, before]
+        with_own_room(vec![after, before], own_room, place)
     }
 }
 
@@ -3349,9 +3932,39 @@ fn windows11() -> bool {
 mod tests {
     use super::flags::widgets_allowed;
     use super::parts::Parts;
-    use super::{Geometry, Room, reserve, rooms};
+    use super::{Geometry, Room, own_room_width, rooms};
     use crate::settings::TaskbarPlace;
     use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn reserve_gate_binds_the_attempt_epoch_across_a_fast_toggle() {
+        use super::{Look, State, TaskbarOffsets, ValueFormat, reserve_gate_open};
+        let state = |open, epoch| State {
+            place: TaskbarPlace::default(),
+            offsets: TaskbarOffsets::default(),
+            look: Look::default(),
+            display: String::new(),
+            reserve_space: open,
+            reserve_epoch: epoch,
+            font: String::new(),
+            groups: std::sync::Arc::default(),
+            format: ValueFormat::default(),
+            revision: 1,
+            closed: false,
+            seek: false,
+        };
+        assert!(reserve_gate_open(&state(true, 1), 1));
+        // Fast off/on ends enabled again but with a newer epoch: an attempt
+        // bound to the old epoch must not commit.
+        let fast = state(true, 3);
+        assert!(fast.reserve_space);
+        assert!(!reserve_gate_open(&fast, 1));
+        assert!(reserve_gate_open(&fast, 3));
+        assert!(!reserve_gate_open(&state(false, 2), 2));
+        let mut closed = state(true, 3);
+        closed.closed = true;
+        assert!(!reserve_gate_open(&closed, 3));
+    }
 
     #[test]
     fn new_readings_leave_a_missing_taskbar_to_be_looked_for_every_two_seconds() {
@@ -3359,7 +3972,7 @@ mod tests {
             CHECK, Group, Look, Monitor, Shared, Sought, State, TaskbarOffsets, ValueFormat, Wake,
         };
         use argus_view_logic::taskbar_layout::Cell;
-        use std::sync::atomic::AtomicIsize;
+        use std::sync::atomic::{AtomicIsize, AtomicU64};
         use std::sync::{Arc, Condvar, Mutex};
         use std::time::Instant;
 
@@ -3371,6 +3984,7 @@ mod tests {
                     look: Look::default(),
                     display: String::new(),
                     reserve_space: false,
+                    reserve_epoch: 1,
                     font: String::new(),
                     groups: Arc::default(),
                     format: ValueFormat::default(),
@@ -3379,6 +3993,8 @@ mod tests {
                     seek: false,
                 }),
                 control: AtomicIsize::new(0),
+                reserve_host: AtomicIsize::new(0),
+                reserve_gate_epoch: AtomicU64::new(0),
                 done: (Mutex::new(false), Condvar::new()),
                 test_hover: Mutex::new(None),
                 adjust: Mutex::new(Vec::new()),
@@ -3525,7 +4141,7 @@ mod tests {
             scale: 1.,
             content: None,
             parts: None,
-            own_slots: [None; reserve::MAX_SLOTS as usize],
+            own_slots: Vec::new(),
         }
     }
 
@@ -3545,7 +4161,10 @@ mod tests {
         assert_eq!(place(&g, 200, TaskbarPlace::Tray), Some(2047 - 4 - 200));
         assert_eq!(place(&g, 200, TaskbarPlace::Start), Some(4));
         // The widgets button takes the start of a centred taskbar…
-        let widgets = Geometry { widgets: true, ..g };
+        let widgets = Geometry {
+            widgets: true,
+            ..g.clone()
+        };
         assert_eq!(place(&widgets, 200, TaskbarPlace::Start), Some(164));
         assert_eq!(place(&widgets, 200, TaskbarPlace::Tray), Some(1843));
         // …and the end of one whose buttons start at the left, where the
@@ -3563,7 +4182,7 @@ mod tests {
             windows11: false,
             centred: false,
             widgets: false,
-            ..g
+            ..g.clone()
         };
         assert_eq!(place(&ten, 200, TaskbarPlace::Start), Some(1843));
     }
@@ -3610,7 +4229,7 @@ mod tests {
         let left = Geometry {
             centred: false,
             start: Some([12, 1392, 57, 1440]),
-            ..g
+            ..g.clone()
         };
         assert_eq!(
             rooms(&left, TaskbarPlace::Start),
@@ -3650,7 +4269,10 @@ mod tests {
             }]
         );
         // Without the start button found, the same.
-        let unseen = Geometry { start: None, ..g };
+        let unseen = Geometry {
+            start: None,
+            ..g.clone()
+        };
         assert_eq!(
             rooms(&unseen, TaskbarPlace::Start),
             [Room {
@@ -3663,7 +4285,7 @@ mod tests {
         // free, tried first when the place asks for the start.
         let centred = Geometry {
             start: Some([900, 1392, 948, 1440]),
-            ..g
+            ..g.clone()
         };
         let by_tray = Room {
             start: 952,
@@ -3681,7 +4303,7 @@ mod tests {
         // Past the taskbar's own buttons before it (StartAllBack's weather).
         let weather = Geometry {
             leading: Some([0, 1392, 72, 1440]),
-            ..centred
+            ..centred.clone()
         };
         assert_eq!(
             rooms(&weather, TaskbarPlace::Start),
@@ -3696,7 +4318,7 @@ mod tests {
         // Windows 10 without its buttons found: by the tray, nothing narrowed.
         let unknown = Geometry {
             classic_buttons: None,
-            ..centred
+            ..centred.clone()
         };
         assert_eq!(
             rooms(&unknown, TaskbarPlace::Start),
@@ -3772,7 +4394,7 @@ mod tests {
         // where the monitor lies at its end.
         let few = Geometry {
             start: Some([0, 600, 48, 633]),
-            ..g
+            ..g.clone()
         };
         let above = rooms(&few, TaskbarPlace::Tray)[0];
         assert_eq!((above.start, above.end), (844, 920));
@@ -3792,7 +4414,7 @@ mod tests {
             tray: Some([2512, 924, 2560, 1440]),
             start: Some([2512, 161, 2560, 194]),
             widgets: true,
-            ..g
+            ..g.clone()
         };
         assert_eq!(
             rooms(&right, TaskbarPlace::Start)[0],
@@ -3803,7 +4425,7 @@ mod tests {
         let from_top = Geometry {
             centred: false,
             start: Some([2512, 8, 2560, 41]),
-            ..right
+            ..right.clone()
         };
         let only = Room {
             start: 45,
@@ -3819,7 +4441,7 @@ mod tests {
             start: None,
             widgets: false,
             scale: 1.5,
-            ..right
+            ..right.clone()
         };
         assert_eq!(
             rooms(&secondary, TaskbarPlace::Tray)[0],
@@ -3862,7 +4484,7 @@ mod tests {
             centred: false,
             start: Some([12, 1392, 57, 1440]),
             parts: Some(parts(Some((12, 1900)), None, None)),
-            ..g
+            ..g.clone()
         };
         assert_eq!(
             rooms(&left, TaskbarPlace::Start),
@@ -3877,7 +4499,7 @@ mod tests {
         // mirror still holds, the buttons come back where they would.
         let few = Geometry {
             parts: Some(parts(Some((796, 1000)), None, None)),
-            ..g
+            ..g.clone()
         };
         assert_eq!(rooms(&few, TaskbarPlace::Tray)[0].start, 2560 - 796 + 4);
     }
@@ -3892,13 +4514,13 @@ mod tests {
         // Not read: the reserve stays.
         let unread = Geometry {
             parts: Some(parts(Some((796, 1000)), None, None)),
-            ..g
+            ..g.clone()
         };
         assert_eq!(rooms(&unread, TaskbarPlace::Start)[0].start, 164);
         // Read at the start, narrower than the reserve.
         let read = Geometry {
             parts: Some(parts(Some((796, 1000)), Some((0, 96)), None)),
-            ..g
+            ..g.clone()
         };
         assert_eq!(rooms(&read, TaskbarPlace::Start)[0].start, 100);
         // Buttons from the left, the widgets button by the tray.
@@ -3906,7 +4528,7 @@ mod tests {
             centred: false,
             start: Some([12, 1392, 57, 1440]),
             parts: Some(parts(Some((12, 400)), Some((1900, 2000)), None)),
-            ..g
+            ..g.clone()
         };
         let by_tray = rooms(&left, TaskbarPlace::Tray)[0];
         assert_eq!((by_tray.start, by_tray.end), (404, 1896));
@@ -3960,7 +4582,7 @@ mod tests {
         // Left-aligned, the same room.
         let left = Geometry {
             centred: false,
-            ..g
+            ..g.clone()
         };
         let by_tray = rooms(&left, TaskbarPlace::Tray);
         assert_eq!((by_tray[0].start, by_tray[0].end), (2361 + 4, 3202 - 4));
@@ -4033,7 +4655,7 @@ mod tests {
                 start: Some(row(530, 575)),
                 ..stale.parts.unwrap()
             }),
-            ..stale
+            ..stale.clone()
         };
         assert_eq!(
             rooms(&read, TaskbarPlace::Start)[0],
@@ -4051,7 +4673,7 @@ mod tests {
                 start: Some(row(-48, 0)),
                 ..stale.parts.unwrap()
             }),
-            ..stale
+            ..stale.clone()
         };
         assert_eq!(place(&outside, 200, TaskbarPlace::Start), None);
     }
@@ -4124,7 +4746,7 @@ mod tests {
         // Not read: as long as the clock may be.
         let unread = Geometry {
             parts: Some(parts(Some((796, 1000)), None, None)),
-            ..g
+            ..g.clone()
         };
         assert_eq!(rooms(&unread, TaskbarPlace::Tray)[0].end, 2560 - 160);
     }
@@ -4146,14 +4768,14 @@ mod tests {
         assert_eq!(rooms(&plain, TaskbarPlace::Tray)[0].end, 846);
         let slot = [850, 0, 1150, 48];
         let with_slot = Geometry {
-            own_slots: [Some(slot), None, None],
-            ..plain
+            own_slots: vec![slot],
+            ..plain.clone()
         };
         assert_eq!(rooms(&with_slot, TaskbarPlace::Tray)[0].end, 1146);
         // A gap before the slot does not extend the room.
         let detached = Geometry {
             tray: Some([800, 0, 1200, 48]),
-            ..with_slot
+            ..with_slot.clone()
         };
         assert_eq!(rooms(&detached, TaskbarPlace::Tray)[0].end, 796);
         // A slot covering task buttons is refused.
@@ -4162,7 +4784,7 @@ mod tests {
                 buttons: Some([12, 0, 900, 48]),
                 ..plain.parts.unwrap()
             }),
-            ..with_slot
+            ..with_slot.clone()
         };
         assert_eq!(rooms(&over_buttons, TaskbarPlace::Tray)[0].end, 846);
         // The tray's first button is a control, not our slot: a slot
@@ -4172,9 +4794,548 @@ mod tests {
                 tray: Some(slot),
                 ..plain.parts.unwrap()
             }),
-            ..with_slot
+            ..with_slot.clone()
         };
         assert_eq!(rooms(&own_tray, TaskbarPlace::Tray)[0].end, 846);
+    }
+
+    #[test]
+    fn own_room_width_tracks_incremental_own_width_for_batch_planning() {
+        let plain = Geometry {
+            bar: [0, 0, 1200, 48],
+            tray: Some([850, 0, 1200, 48]),
+            parts: Some(Parts {
+                buttons: Some([12, 0, 500, 48]),
+                start: Some([12, 0, 57, 48]),
+                widgets: None,
+                tray: Some([1150, 0, 1200, 48]),
+            }),
+            centred: false,
+            ..geometry()
+        };
+        assert_eq!(own_room_width(&plain, TaskbarPlace::Tray), None);
+        let extended = Geometry {
+            own_slots: vec![[850, 0, 1150, 48]],
+            ..plain
+        };
+        // Extension grows the ordinary tray-side room from 504..846 to
+        // 504..1146; this is the width a further slot would extend.
+        assert_eq!(own_room_width(&extended, TaskbarPlace::Tray), Some(642));
+
+        let plain = Geometry {
+            bar: [0, 0, 1300, 48],
+            tray: Some([1100, 0, 1300, 48]),
+            parts: Some(Parts {
+                buttons: Some([12, 0, 500, 48]),
+                start: Some([12, 0, 57, 48]),
+                widgets: None,
+                tray: Some([1100, 0, 1290, 48]),
+            }),
+            centred: false,
+            ..geometry()
+        };
+        let one = Geometry {
+            own_slots: vec![[1140, 0, 1180, 48]],
+            ..plain.clone()
+        };
+        let two = Geometry {
+            own_slots: vec![[1140, 0, 1180, 48], [1180, 0, 1220, 48]],
+            ..plain
+        };
+        assert_eq!(own_room_width(&one, TaskbarPlace::Tray), Some(40));
+        assert_eq!(own_room_width(&two, TaskbarPlace::Tray), Some(80));
+    }
+
+    #[test]
+    fn own_slots_in_a_tray_gap_form_only_their_own_room_after_a_protected_control() {
+        let plain = Geometry {
+            bar: [0, 0, 1300, 48],
+            tray: Some([1100, 0, 1300, 48]),
+            parts: Some(Parts {
+                buttons: Some([12, 0, 500, 48]),
+                start: Some([12, 0, 57, 48]),
+                widgets: None,
+                tray: Some([1100, 0, 1290, 48]),
+            }),
+            centred: false,
+            ..geometry()
+        };
+        let own = [1140, 0, 1180, 48];
+        let with_own = Geometry {
+            own_slots: vec![own],
+            ..plain.clone()
+        };
+        let order = rooms(&with_own, TaskbarPlace::Tray);
+        // The protected show-hidden button ends at 1140; the own chain
+        // 1140..1180 is its own room, not a bridge over the chevron.
+        assert_eq!(
+            order[0],
+            Room {
+                start: 1140,
+                end: 1180,
+                at_end: true,
+                narrows: false,
+            }
+        );
+        assert_eq!(order[1].start, 504);
+        assert_eq!(order[1].end, 1100 - 4);
+        // The monitor placed in the ordinary start side is not moved into
+        // the tray gap when Start is preferred.
+        let start_order = rooms(&with_own, TaskbarPlace::Start);
+        assert_ne!(start_order[0].start, 1140);
+        // A chain overlapping task buttons or with a gap is never offered.
+        let over_buttons = Geometry {
+            own_slots: vec![[400, 0, 440, 48]],
+            ..with_own
+        };
+        assert!(
+            rooms(&over_buttons, TaskbarPlace::Tray)
+                .iter()
+                .all(|room| room.start != 400)
+        );
+        let gapped = Geometry {
+            own_slots: vec![own, [1182, 0, 1222, 48]],
+            ..with_own
+        };
+        assert!(
+            rooms(&gapped, TaskbarPlace::Tray)
+                .iter()
+                .all(|room| room.start != 1140)
+        );
+    }
+
+    #[test]
+    fn real_trial_geometry_keeps_the_preferred_baseline_and_never_counts_the_alternate_room() {
+        // Trial geometry on the 2560px, 125% taskbar. Before adding a slot
+        // 1879..1919 is the protected show-hidden button; after Explorer adds
+        // the slot that same x interval is our own slot and the protected
+        // button has moved left to 1839..1879. The tray window grows left too.
+        let bar = [0, 1380, 2560, 1440];
+        let chevron = [1879, 1380, 1919, 1440];
+        let before = Geometry {
+            bar,
+            tray: Some([1880, 1380, 2560, 1440]),
+            feeds: None,
+            classic_buttons: None,
+            windows11: true,
+            centred: true,
+            widgets: false,
+            start: Some([868, 1380, 924, 1440]),
+            leading: None,
+            scale: 1.25,
+            content: None,
+            parts: Some(Parts {
+                buttons: Some([868, 1380, 1692, 1440]),
+                start: Some([868, 1380, 924, 1440]),
+                widgets: None,
+                tray: Some(chevron),
+            }),
+            own_slots: Vec::new(),
+        };
+        let mut fit = |length| {
+            if length < 150 {
+                return None;
+            }
+            let cut = if length < 250 { 1 } else { 0 };
+            Some(super::Layout {
+                width: length,
+                height: 1,
+                cut: vec!["reading".into(); cut],
+                ..Default::default()
+            })
+        };
+        let offsets = super::TaskbarOffsets::default();
+        let pixels = |_: u16| 0;
+        let along = |layout: &super::Layout| layout.width;
+        // Preferred tray room: 177px wide, cuts one reading. The alternate
+        // left room holds both readings but is not the chosen side's baseline.
+        let tray_room = rooms(&before, TaskbarPlace::Tray)[0];
+        assert_eq!((tray_room.start, tray_room.end), (1697, 1874));
+        fn cut_in_side(
+            geometry: &Geometry,
+            fit: &mut impl FnMut(i32) -> Option<super::Layout>,
+        ) -> usize {
+            let offsets = super::TaskbarOffsets::default();
+            let pixels = |_: u16| 0;
+            let along = |layout: &super::Layout| layout.width;
+            let mut classic = super::ClassicSpace::default();
+            super::place_in_side(
+                geometry,
+                TaskbarPlace::Tray,
+                offsets,
+                &mut classic,
+                &pixels,
+                &along,
+                fit,
+            )
+            .map(|(placed, _)| placed.layout.cut.len())
+            .unwrap_or(2)
+        }
+        assert_eq!(cut_in_side(&before, &mut fit), 1);
+        let plain_any_room = super::place_in_rooms(
+            &before,
+            TaskbarPlace::Tray,
+            offsets,
+            &mut super::ClassicSpace::default(),
+            &pixels,
+            &along,
+            &mut fit,
+        )
+        .expect("one room fits");
+        assert_eq!(plain_any_room.0.layout.cut.len(), 1);
+        // After add: chevron moved left 40px, own slot took 1879..1919, tray
+        // window left moved 1880 -> 1840. The protected chevron stays
+        // untouched and separates our 40px own block from the free room.
+        let after = Geometry {
+            tray: Some([1840, 1380, 2560, 1440]),
+            parts: Some(Parts {
+                tray: Some([1839, 1380, 2520, 1440]),
+                ..before.parts.unwrap()
+            }),
+            own_slots: vec![[1879, 1380, 1919, 1440]],
+            ..before
+        };
+        let order = rooms(&after, TaskbarPlace::Tray);
+        assert_eq!((order[0].start, order[0].end), (1879, 1919));
+        assert_eq!((order[1].start, order[1].end), (1697, 1834));
+        assert_eq!((order[2].start, order[2].end), (5, 863));
+        // Own slot and protected chevron/next control are adjacent, never
+        // overlapping; there is no room span bridging over the protected one.
+        assert!(order[0].start >= 1879 && order[0].end <= 1919);
+        assert_eq!(
+            cut_in_side(&after, &mut fit),
+            2,
+            "tray side loses its reading"
+        );
+        let anywhere = super::place_in_rooms(
+            &after,
+            TaskbarPlace::Tray,
+            offsets,
+            &mut super::ClassicSpace::default(),
+            &pixels,
+            &along,
+            &mut fit,
+        )
+        .expect("alternate left room still holds both readings");
+        assert_eq!(anywhere.0.layout.cut.len(), 0);
+        // The alternate cut 0 must not suppress a preferred-side candidate,
+        // nor make the gainless preferred slot attempt look successful.
+        let baseline = cut_in_side(&before, &mut fit);
+        let candidate = cut_in_side(&after, &mut fit);
+        assert!(!super::candidate_better(true, Some(candidate), baseline));
+    }
+
+    #[test]
+    fn crowded_tray_start_can_show_more_in_its_own_block_without_covering_protected_controls() {
+        // A crowded preferred tray room (59px) fits one reading (first reading
+        // >=40px) with one cut; the alternate left room fits all. Two 40px
+        // own slots form one contiguous 80px room after the protected
+        // show-hidden button, which fits both readings (full width 75px).
+        let bar = [0, 0, 1300, 48];
+        let plain = Geometry {
+            bar,
+            tray: Some([764, 0, 1300, 48]),
+            feeds: None,
+            classic_buttons: None,
+            windows11: true,
+            centred: true,
+            widgets: false,
+            start: Some([604, 0, 649, 48]),
+            leading: None,
+            scale: 1.,
+            content: None,
+            parts: Some(Parts {
+                buttons: Some([604, 0, 696, 48]),
+                start: Some([604, 0, 649, 48]),
+                widgets: None,
+                tray: Some([763, 0, 803, 48]),
+            }),
+            own_slots: Vec::new(),
+        };
+        let mut fit = |length| {
+            if length < 40 {
+                return None;
+            }
+            let cut = if length < 75 { 1 } else { 0 };
+            Some(super::Layout {
+                width: length,
+                height: 1,
+                cut: vec!["reading".into(); cut],
+                ..Default::default()
+            })
+        };
+        let offsets = super::TaskbarOffsets::default();
+        let pixels = |_: u16| 0;
+        let along = |layout: &super::Layout| layout.width;
+        fn cut_in_side(
+            geometry: &Geometry,
+            fit: &mut impl FnMut(i32) -> Option<super::Layout>,
+        ) -> usize {
+            let offsets = super::TaskbarOffsets::default();
+            let pixels = |_: u16| 0;
+            let along = |layout: &super::Layout| layout.width;
+            let mut classic = super::ClassicSpace::default();
+            super::place_in_side(
+                geometry,
+                TaskbarPlace::Tray,
+                offsets,
+                &mut classic,
+                &pixels,
+                &along,
+                fit,
+            )
+            .map(|(placed, _)| placed.layout.cut.len())
+            .unwrap_or(2)
+        }
+        let baseline = cut_in_side(&plain, &mut fit);
+        assert_eq!(baseline, 1);
+        // The alternate left room fits all readings, but that must neither
+        // become the preferred baseline nor suppress the own-block candidate.
+        let mut left_classic = super::ClassicSpace::default();
+        let left = super::place_in_side(
+            &plain,
+            TaskbarPlace::Start,
+            offsets,
+            &mut left_classic,
+            &pixels,
+            &along,
+            &mut fit,
+        )
+        .expect("left room fits");
+        assert_eq!(left.0.layout.cut.len(), 0);
+        // After two slots: protected chevron 763..803 moved left to 683..723;
+        // contiguous own slots occupy 723..763 and 763..803; existing tray
+        // controls remain right of 803.
+        let after = Geometry {
+            tray: Some([684, 0, 1300, 48]),
+            parts: Some(Parts {
+                tray: Some([683, 0, 1100, 48]),
+                ..plain.parts.unwrap()
+            }),
+            own_slots: vec![[723, 0, 763, 48], [763, 0, 803, 48]],
+            ..plain.clone()
+        };
+        let order = rooms(&after, TaskbarPlace::Tray);
+        assert_eq!((order[0].start, order[0].end), (723, 803));
+        assert_eq!(cut_in_side(&after, &mut fit), 0);
+        assert!(super::candidate_better(
+            true,
+            Some(cut_in_side(&after, &mut fit)),
+            baseline
+        ));
+        // Own slots end at the protected control boundary and never cover it.
+        assert_eq!((after.own_slots[0][0], after.own_slots[1][2]), (723, 803));
+    }
+
+    #[test]
+    fn larger_ordinary_same_side_room_is_not_mistaken_for_own_slot_gain() {
+        let bar = [0, 0, 1300, 48];
+        let plain = Geometry {
+            bar,
+            tray: Some([764, 0, 1300, 48]),
+            feeds: None,
+            classic_buttons: None,
+            windows11: true,
+            centred: false,
+            widgets: false,
+            start: Some([100, 0, 145, 48]),
+            leading: None,
+            scale: 1.,
+            content: None,
+            parts: Some(Parts {
+                buttons: Some([100, 0, 696, 48]),
+                start: Some([100, 0, 145, 48]),
+                widgets: None,
+                tray: Some([763, 0, 803, 48]),
+            }),
+            own_slots: Vec::new(),
+        };
+        let after = Geometry {
+            tray: Some([684, 0, 1300, 48]),
+            parts: Some(Parts {
+                buttons: Some([100, 0, 300, 48]),
+                tray: Some([683, 0, 1100, 48]),
+                ..plain.parts.unwrap()
+            }),
+            own_slots: vec![[723, 0, 763, 48]],
+            ..plain.clone()
+        };
+        let offsets = super::TaskbarOffsets::default();
+        let pixels = |_: u16| 0;
+        let along = |layout: &super::Layout| layout.width;
+        // Baseline preferred room 59px; after adding the placeholder the
+        // reflowed task buttons make the same-side ordinary room 371px wide
+        // while own block is only 40px. Both are preferred-side candidates.
+        let mut fit = |length| {
+            if length < 40 {
+                return None;
+            }
+            let cut = if length < 75 { 1 } else { 0 };
+            Some(super::Layout {
+                width: length,
+                height: 1,
+                cut: vec!["reading".into(); cut],
+                ..Default::default()
+            })
+        };
+        let baseline = super::place_in_side(
+            &plain,
+            TaskbarPlace::Tray,
+            offsets,
+            &mut super::ClassicSpace::default(),
+            &pixels,
+            &along,
+            &mut fit,
+        )
+        .expect("baseline room")
+        .0
+        .layout
+        .cut
+        .len();
+        assert_eq!(baseline, 1);
+        let candidate = super::place_in_side(
+            &after,
+            TaskbarPlace::Tray,
+            offsets,
+            &mut super::ClassicSpace::default(),
+            &pixels,
+            &along,
+            &mut fit,
+        )
+        .expect("preferred-side candidate");
+        assert_eq!(
+            candidate.1.start, 304,
+            "larger same-side ordinary room wins"
+        );
+        assert_eq!(candidate.0.layout.cut.len(), 0);
+        assert!(super::candidate_better(
+            true,
+            Some(candidate.0.layout.cut.len()),
+            baseline
+        ));
+        // Natural recovery or task-button reflow in an ordinary room is not
+        // attributed to placeholders: only an own-slot room counts as gain.
+        assert!(!super::own_room_active(
+            &after,
+            TaskbarPlace::Tray,
+            &candidate.1
+        ));
+        // Equal cut keeps the original room order (own block first here).
+        let mut tie = |length: i32| {
+            Some(super::Layout {
+                width: length.max(1),
+                height: 1,
+                cut: if length < 500 {
+                    vec!["reading".into()]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            })
+        };
+        let tied = super::place_in_side(
+            &after,
+            TaskbarPlace::Tray,
+            offsets,
+            &mut super::ClassicSpace::default(),
+            &pixels,
+            &along,
+            &mut tie,
+        )
+        .expect("tied candidates");
+        assert_eq!(tied.1.start, 723, "tie keeps own room first in order");
+        assert!(super::own_room_active(&after, TaskbarPlace::Tray, &tied.1));
+    }
+
+    #[test]
+    fn three_actual_slots_can_widen_a_room_though_the_control_is_only_30px() {
+        // A 30px protected control at the tray start made a guessed-width
+        // preflight skip a 99px room; three real 40px slots form a 120px
+        // same-side block that fits both readings (full width 110px).
+        let bar = [0, 0, 1400, 48];
+        let plain = Geometry {
+            bar,
+            tray: Some([308, 0, 1400, 48]),
+            feeds: None,
+            classic_buttons: None,
+            windows11: true,
+            centred: false,
+            widgets: false,
+            start: Some([0, 0, 20, 48]),
+            leading: None,
+            scale: 1.,
+            content: None,
+            parts: Some(Parts {
+                buttons: Some([20, 0, 200, 48]),
+                start: Some([0, 0, 20, 48]),
+                widgets: None,
+                tray: Some([307, 0, 337, 48]),
+            }),
+            own_slots: Vec::new(),
+        };
+        let after = Geometry {
+            tray: Some([188, 0, 1400, 48]),
+            parts: Some(Parts {
+                tray: Some([187, 0, 1100, 48]),
+                ..plain.parts.unwrap()
+            }),
+            own_slots: vec![[217, 0, 257, 48], [257, 0, 297, 48], [297, 0, 337, 48]],
+            ..plain.clone()
+        };
+        let offsets = super::TaskbarOffsets::default();
+        let pixels = |_: u16| 0;
+        let along = |layout: &super::Layout| layout.width;
+        let mut fit = |length| {
+            if length < 40 {
+                return None;
+            }
+            let cut = if length < 110 { 1 } else { 0 };
+            Some(super::Layout {
+                width: length,
+                height: 1,
+                cut: vec!["reading".into(); cut],
+                ..Default::default()
+            })
+        };
+        let baseline = super::place_in_side(
+            &plain,
+            TaskbarPlace::Tray,
+            offsets,
+            &mut super::ClassicSpace::default(),
+            &pixels,
+            &along,
+            &mut fit,
+        )
+        .expect("baseline")
+        .0
+        .layout
+        .cut
+        .len();
+        assert_eq!(baseline, 1);
+        let order = rooms(&after, TaskbarPlace::Tray);
+        assert_eq!((order[0].start, order[0].end), (217, 337));
+        let candidate = super::place_in_side(
+            &after,
+            TaskbarPlace::Tray,
+            offsets,
+            &mut super::ClassicSpace::default(),
+            &pixels,
+            &along,
+            &mut fit,
+        )
+        .expect("own block fits both readings");
+        assert_eq!(candidate.1.start, 217);
+        assert_eq!(candidate.0.layout.cut.len(), 0);
+        assert!(super::own_room_active(
+            &after,
+            TaskbarPlace::Tray,
+            &candidate.1
+        ));
+        assert!(super::candidate_better(
+            true,
+            Some(candidate.0.layout.cut.len()),
+            baseline
+        ));
     }
 
     #[test]
@@ -4203,7 +5364,7 @@ mod tests {
             scale: 1.,
             content: None,
             parts: None,
-            own_slots: [None; reserve::MAX_SLOTS as usize],
+            own_slots: Vec::new(),
         };
         let order = rooms(&g, TaskbarPlace::Tray);
         assert_eq!(order.len(), 2);

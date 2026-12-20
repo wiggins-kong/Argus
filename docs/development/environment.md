@@ -81,12 +81,16 @@
 | `ARGUS_TEST_TRAY_DELAY_MS` | 1–10000 的整数 | 故障注入：每次托盘调用改为等待该毫秒数后报告成功 |
 | `ARGUS_TEST_BACKDROP_BUILD` | Windows 构建号 | 仅开发构建的独立测试实例：以该构建号判定系统背景材质的支持情况 |
 | `ARGUS_TEST_DATA_ROOT` | 文件夹路径 | 独立测试标识的配置与本地数据改放在该文件夹下 |
+| `ARGUS_TEST_TRAY_RESERVE` | `1` | 测试标识的旧隔离验证入口：需同时设置测试标识、`ARGUS_TEST_DATA_ROOT` 与 `ARGUS_DISPOSABLE_MACHINE=1`；普通启动不需要 |
 
 各变量的补充说明：
 
 - `ARGUS_TEST_HISTORY`：带 `--test` 或 `--fixture` 的实例默认不写历史；`perf-native.mjs --history` 自动设置该变量。
 - `ARGUS_TEST_TRAY_DELAY_MS`：仅限带 `--test` 与独立测试标识的实例；`resilience-native.mjs --tray-delay` 自动设置。
 - `ARGUS_TEST_BACKDROP_BUILD`：`backdrop-fallback.json` 自带此设置。
+- `ARGUS_TEST_TRAY_RESERVE`：仅用于测试标识的显式隔离验证入口，普通启动不需要，说明见下文。
+
+普通非测试启动打开**预留空间**即可使用真实占位，无需这些变量。测试标识仍须同时设置 `ARGUS_TEST_TRAY_RESERVE=1`、`ARGUS_TEST_DATA_ROOT` 与 `ARGUS_DISPOSABLE_MACHINE=1`，且不带 `--test`/`--fixture`。测试参数进程不执行真实写入或恢复。该入口写入 `HKCU\Control Panel\NotifyIconSettings`，仅限允许改动该设置的环境；普通启动开关关闭时只恢复已确认遗留记录。
 
 `ARGUS_TEST_DATA_ROOT` 用于无法写入用户目录的沙箱，例如设为 `target\test-profiles`。独立测试标识（`dev.argus.taskmanager.test.<标签>`）的配置与本地数据改放在 `<路径>\APPDATA\<标识>` 与 `<路径>\LOCALAPPDATA\<标识>`。
 

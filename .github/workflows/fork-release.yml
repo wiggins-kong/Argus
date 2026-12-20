@@ -77,8 +77,15 @@ jobs:
         working-directory: staged
         run: |
           sha256sum --check SHA256SUMS.txt
-          mv "Argus_${BASE}_x64-setup.exe" "Argus_${VERSION}_x64-setup.exe"
-          mv "Argus_${BASE}_x64.exe" "Argus_${VERSION}_x64.exe"
+          shopt -s nullglob
+          installers=(Argus_*_x64-setup.exe)
+          if (( ${#installers[@]} != 1 )); then
+            echo '::error::Expected exactly one x64 installer.'
+            exit 1
+          fi
+          installer=${installers[0]}
+          mv "$installer" "Argus_${VERSION}_x64-setup.exe"
+          mv "${installer%-setup.exe}.exe" "Argus_${VERSION}_x64.exe"
       - name: Create GitHub Release draft
         env:
           GH_TOKEN: ${{ github.token }}

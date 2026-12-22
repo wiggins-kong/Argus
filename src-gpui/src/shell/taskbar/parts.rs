@@ -61,8 +61,13 @@ const TIMEOUT: u32 = 1_000;
 pub(crate) struct Parts {
     /// From the start button to the last task button (or the button that
     /// opens those that do not fit), with the search and task view buttons
-    /// between.
+    /// between; only those past `kept` where it is known.
     pub buttons: Option<[i32; 4]>,
+    /// The start button and those beside it (the search, task view and
+    /// widgets buttons may be), where a tool such as Windhawk's "Start button
+    /// always on the left" keeps them at the start of a taskbar whose other
+    /// buttons are centred, apart from those (#656).
+    pub kept: Option<[i32; 4]>,
     /// The start button itself. The shell's `Start` window, meant to lie
     /// over it, may lie at the taskbar's start instead for a while
     /// (26300.10251, on another display's taskbar).
@@ -85,6 +90,14 @@ struct Ask {
     message: u32,
     /// The latest full-enumeration request ticket.
     requested: u64,
+    /// Generation of the content and centre, bumped on every change so
+    /// returning to an earlier context (A→B→A) never reuses an old sample or
+    /// in-flight query.
+    generation: u64,
+    /// Where the taskbar lies, screen pixels, when its buttons are centred:
+    /// a start button read at its start may be kept apart from them
+    /// (`Parts::kept`).
+    centred: Option<[i32; 4]>,
     /// Search for the elements now rather than read those found.
     fresh: bool,
     /// Search the elements on the next scheduled read rather than waking
@@ -96,11 +109,14 @@ struct Ask {
     quit: bool,
 }
 
-/// One reading kept by the reader thread, its content window, tray controls,
-/// timestamp and the refresh ticket captured by its query.
+/// One reading kept by the reader thread, its content window, centred
+/// taskbar, tray controls, timestamp and the refresh ticket captured by its
+/// query.
 #[derive(Clone)]
 struct Stored {
     content: isize,
+    centred: Option<[i32; 4]>,
+    generation: u64,
     parts: Parts,
     tray: TrayRead,
     at: Instant,
@@ -201,33 +217,44 @@ pub(super) struct Reader {
 
 impl Reader {
     /// Asks for the parts of the taskbar whose content window is `content`
-    /// (none: no taskbar to read), waking `wake` with `message` when they
-    /// changed; the parts and timestamp of one sample of that taskbar, if
+    /// (none: no taskbar to read), lying at `centred` when its buttons are
+    /// centred, waking `wake` with `message` when they changed; the parts,
+    /// tray controls, timestamp and ticket of one sample of that taskbar, if
     /// any yet.
     pub(super) fn watch(
         &mut self,
         content: Option<HWND>,
+        centred: Option<[i32; 4]>,
         wake: HWND,
         message: u32,
     ) -> Option<Sample> {
         let content = content.map_or(0, |window| window.0 as isize);
-        {
+        let generation = {
             let mut ask = self.inner.ask.lock().unwrap();
+            let changed = ask.content != content || ask.centred != centred;
+            let generation = if changed {
+                ask.generation.wrapping_add(1).max(1)
+            } else {
+                ask.generation
+            };
             let next = Ask {
                 content,
                 wake: wake.0 as isize,
                 message,
                 requested: ask.requested,
+                generation,
+                centred,
                 fresh: ask.fresh || ask.content != content,
                 paced: ask.paced,
-                notify: ask.notify || ask.content != content,
+                notify: ask.notify || changed,
                 quit: false,
             };
             if *ask != next {
                 *ask = next;
                 self.inner.asked.notify_all();
             }
-        }
+            generation
+        };
         if content != 0 && !self.started && !self.failed {
             let inner = self.inner.clone();
             match std::thread::Builder::new()
@@ -241,7 +268,7 @@ impl Reader {
                 }
             }
         }
-        cached(&self.inner, content)
+        cached(&self.inner, content, centred, generation)
     }
 
     /// Reads no taskbar: the monitor left its own.
@@ -249,6 +276,7 @@ impl Reader {
         let mut ask = self.inner.ask.lock().unwrap();
         if ask.content != 0 {
             ask.content = 0;
+            ask.generation = ask.generation.wrapping_add(1).max(1);
             self.inner.asked.notify_all();
         }
     }
@@ -287,11 +315,22 @@ impl Drop for Reader {
     }
 }
 
-/// The parts and timestamp of one sample of `content`, from the same read.
-fn cached(inner: &Inner, content: isize) -> Option<Sample> {
+/// The parts and timestamp of one sample of `content` at `centred` in
+/// `generation`, from the same read.
+fn cached(
+    inner: &Inner,
+    content: isize,
+    centred: Option<[i32; 4]>,
+    generation: u64,
+) -> Option<Sample> {
     let read = inner.read.lock().unwrap();
     read.as_ref()
-        .filter(|stored| stored.content == content && content != 0)
+        .filter(|stored| {
+            stored.content == content
+                && stored.centred == centred
+                && stored.generation == generation
+                && content != 0
+        })
         .map(|stored| Sample {
             parts: stored.parts,
             tray: stored.tray.clone(),
@@ -301,10 +340,12 @@ fn cached(inner: &Inner, content: isize) -> Option<Sample> {
 }
 
 /// The request captured before one query starts: the exact content window,
-/// wake target and ticket that query covers.
+/// centred taskbar, generation, wake target and ticket that query covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Request {
     content: isize,
+    centred: Option<[i32; 4]>,
+    generation: u64,
     wake: isize,
     message: u32,
     search: bool,
@@ -317,6 +358,8 @@ struct Request {
 fn capture(ask: &mut Ask) -> Request {
     let request = Request {
         content: ask.content,
+        centred: ask.centred,
+        generation: ask.generation,
         wake: ask.wake,
         message: ask.message,
         search: ask.fresh || ask.paced,
@@ -341,6 +384,8 @@ fn wakes(changed: bool, request: &Request, has_reading: bool) -> bool {
 fn publish(inner: &Inner, request: Request, reading: Option<Reading>, at: Instant) -> bool {
     let next = reading.map(|reading| Stored {
         content: request.content,
+        centred: request.centred,
+        generation: request.generation,
         parts: reading.parts,
         tray: reading.tray,
         at,
@@ -379,7 +424,10 @@ fn run(inner: &Inner) {
         if ask.quit {
             break;
         }
-        let Some(automation) = automation.as_ref().filter(|_| ask.content != 0) else {
+        let Some(automation) = automation
+            .as_ref()
+            .filter(|_| ask.content != 0 && argus_core::standby::active().is_some())
+        else {
             found = None;
             *inner.read.lock().unwrap() = None;
             ask = inner.asked.wait(ask).unwrap();
@@ -387,11 +435,16 @@ fn run(inner: &Inner) {
         };
         let request = capture(&mut ask);
         drop(ask);
-        let reading = automation.read(&mut found, request.content, request.search);
+        let reading = automation.read(&mut found, request.content, request.centred, request.search);
         let at = Instant::now();
         publish(inner, request, reading, at);
         ask = inner.ask.lock().unwrap();
-        if !ask.quit && !ask.fresh && ask.content == request.content {
+        if !ask.quit
+            && !ask.fresh
+            && ask.content == request.content
+            && ask.centred == request.centred
+            && ask.generation == request.generation
+        {
             ask = inner.asked.wait_timeout(ask, EVERY).unwrap().0;
         }
     }
@@ -520,19 +573,25 @@ impl Automation {
     /// Reads the parts of the taskbar content window `content`, with the
     /// elements `found` before, searched for anew when asked (`search`), when
     /// due, or when one went away; none when it could not be read.
-    fn read(&self, found: &mut Option<Found>, content: isize, search: bool) -> Option<Reading> {
+    fn read(
+        &self,
+        found: &mut Option<Found>,
+        content: isize,
+        centred: Option<[i32; 4]>,
+        search: bool,
+    ) -> Option<Reading> {
         let due = found
             .as_ref()
             .is_none_or(|found| found.content != content || found.readings >= SEARCH_EVERY);
         if search || due {
             *found = self.search(content);
         }
-        if let Some(reading) = found.as_mut().and_then(|found| self.parts(found)) {
+        if let Some(reading) = found.as_mut().and_then(|found| self.parts(found, centred)) {
             return Some(reading);
         }
         // One went away: search once more.
         *found = self.search(content);
-        found.as_mut().and_then(|found| self.parts(found))
+        found.as_mut().and_then(|found| self.parts(found, centred))
     }
 
     fn search(&self, content: isize) -> Option<Found> {
@@ -685,9 +744,10 @@ impl Automation {
         unsafe { within.FindFirstBuildCache(scope, condition, &self.raw) }.ok()
     }
 
-    /// Where the elements found lie now, with the visible tray controls of
-    /// this batch; none when one went away.
-    fn parts(&self, found: &mut Found) -> Option<Reading> {
+    /// Where the elements found lie now, on a taskbar lying at `centred`
+    /// when its buttons are centred, with the visible tray controls of this
+    /// batch; none when one went away.
+    fn parts(&self, found: &mut Found, centred: Option<[i32; 4]>) -> Option<Reading> {
         found.readings += 1;
         if !found.merged && found.readings.is_multiple_of(TRAY_EVERY) {
             let site = found.site.as_ref();
@@ -697,45 +757,59 @@ impl Automation {
         let group = place(found.buttons.as_ref())?;
         let widgets = place(found.widgets.as_ref())?;
         let start = place(found.start.as_ref())?;
-        if found.merged {
+        let mut reading = if found.merged {
             let (buttons, tray_items) = match (found.buttons.as_ref(), group) {
                 (Some(within), Some(bounds)) => self.split(within, bounds, widgets)?,
                 _ => (None, Vec::new()),
             };
-            return Some(Reading {
+            Reading {
                 parts: Parts {
                     buttons,
                     start,
                     widgets,
                     tray: tray_span_items(&tray_items),
+                    kept: None,
                 },
                 tray: TrayRead {
                     tree: Some(TrayTree::Merged),
                     items: tray_items,
                 },
-            });
-        }
-        let buttons = match (&found.buttons, group, widgets) {
-            (Some(within), Some(_), Some(widgets)) => {
-                self.buttons_beside(found, within, widgets)?
             }
-            (_, group, _) => group,
+        } else {
+            let buttons = match (&found.buttons, group, widgets) {
+                (Some(within), Some(_), Some(widgets)) => {
+                    self.buttons_beside(found, within, widgets)?
+                }
+                (_, group, _) => group,
+            };
+            let tray = place(found.tray.as_ref())?;
+            let items = found
+                .tray_elements
+                .as_ref()
+                .and_then(|entries| separate_items(entries));
+            Reading::separate(
+                Parts {
+                    buttons,
+                    start,
+                    widgets,
+                    tray,
+                    kept: None,
+                },
+                found.site.is_some(),
+                items,
+            )
         };
-        let tray = place(found.tray.as_ref())?;
-        let items = found
-            .tray_elements
-            .as_ref()
-            .and_then(|entries| separate_items(entries));
-        Some(Reading::separate(
-            Parts {
-                buttons,
-                start,
-                widgets,
-                tray,
-            },
-            found.site.is_some(),
-            items,
-        ))
+        // Only a start button at a centred taskbar's start may be kept apart
+        // from the others: the group's children are read then alone.
+        if let (Some(bar), Some(start), Some(within)) =
+            (centred, reading.parts.start, found.buttons.as_ref())
+            && let Some(axis) = at_start(bar, start)
+            && let Some((kept, others)) = self.kept_apart(within, start, axis)?
+        {
+            reading.parts.kept = Some(kept);
+            reading.parts.buttons = Some(others);
+        }
+        Some(reading)
     }
 }
 
@@ -971,6 +1045,89 @@ impl Automation {
             Some((buttons, tray))
         }
     }
+
+    /// Where the buttons of the group `within` lie when its start button
+    /// (`start`) is kept apart from the others along `axis`: those kept
+    /// with it, and the others (`split_kept`); none when nothing parts
+    /// them, none twice when a child could not be read.
+    fn kept_apart(
+        &self,
+        within: &IUIAutomationElement,
+        start: [i32; 4],
+        axis: usize,
+    ) -> Option<Option<([i32; 4], [i32; 4])>> {
+        unsafe {
+            let all = within
+                .FindAllBuildCache(TreeScope_Children, &self.any, &self.placed)
+                .ok()?;
+            let count = all.Length().ok()?;
+            let mut children = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            for index in 0..count {
+                let child = all.GetElement(index).ok()?;
+                let class = child.CachedClassName().ok()?;
+                if String::from_utf16_lossy(&class).starts_with(TRAY_PREFIX) {
+                    continue;
+                }
+                let RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } = child.CachedBoundingRectangle().ok()?;
+                children.push([left, top, right, bottom]);
+            }
+            Some(split_kept(start, axis, children))
+        }
+    }
+}
+
+/// The axis along a centred taskbar lying at `bar` (0 across, 1 down) when
+/// its start button lies at its start (`start`): no further from it than
+/// the button is long, as where a tool keeps it there.
+fn at_start(bar: [i32; 4], start: [i32; 4]) -> Option<usize> {
+    let axis = usize::from(bar[3] - bar[1] > bar[2] - bar[0]);
+    (start[axis] - bar[axis] < start[axis + 2] - start[axis]).then_some(axis)
+}
+
+/// Splits the buttons of a group whose start button (`start`) a tool may
+/// keep at the taskbar's start, apart from the others centred (the group's
+/// children, `children`, where each lies along `axis`): those from the start
+/// button to the first gap after it, and those past that gap, each as one
+/// span; none when no gap parts them, as when the tool lets the others
+/// push the start button along, or keeps nothing apart. Buttons in a row
+/// may leave a few pixels between them: a gap narrower than half the start
+/// button parts nothing (such a tool keeps the start button apart only with
+/// room for it to spare).
+fn split_kept(
+    start: [i32; 4],
+    axis: usize,
+    children: impl IntoIterator<Item = [i32; 4]>,
+) -> Option<([i32; 4], [i32; 4])> {
+    let join = |a: [i32; 4], b: [i32; 4]| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    };
+    let mut children: Vec<_> = children
+        .into_iter()
+        .filter(|rect| rect[2] > rect[0] && rect[3] > rect[1])
+        .collect();
+    children.sort_by_key(|rect| rect[axis]);
+    let slack = (start[axis + 2] - start[axis]) / 2;
+    let mut kept = start;
+    let mut others = children.into_iter().skip_while(|&rect| {
+        let beside = rect[axis] <= kept[axis + 2] + slack;
+        if beside {
+            kept = join(kept, rect);
+        }
+        beside
+    });
+    let first = others.next()?;
+    let others = others.fold(first, join);
+    Some((kept, others))
 }
 
 /// Where the task buttons and the tray's buttons lie, each as one span.
@@ -1027,12 +1184,12 @@ fn place(element: Option<&IUIAutomationElement>) -> Option<Option<[i32; 4]>> {
 mod tests {
     use super::{
         FRAME_ID, Inner, Parts, Reading, Request, SeparateChildRole, Stored, TRAY_IDS, TRAY_PREFIX,
-        TrayItem, TrayKind, TrayLeaf, TrayRead, TrayTree, cached, capture, classify_tray,
-        guid_from_text, inside_rect, publish, separate_child_role, split_group, tray_detail_from,
-        tray_span_items, wakes,
+        TrayItem, TrayKind, TrayLeaf, TrayRead, TrayTree, at_start, cached, capture, classify_tray,
+        guid_from_text, inside_rect, publish, separate_child_role, split_group, split_kept,
+        tray_detail_from, tray_span_items, wakes,
     };
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Foundation::{HWND, RECT};
 
     #[test]
     fn tray_controls_are_classified_conservatively_for_both_trees() {
@@ -1302,6 +1459,7 @@ mod tests {
             start: Some([100, 1380, 145, 1440]),
             widgets: None,
             tray: Some(first.rect),
+            kept: None,
         };
         let reading = Reading::separate(ordinary, true, Some(items));
         assert_eq!(reading.parts.tray, Some([1766, 1380, 1806, 1440]));
@@ -1330,6 +1488,8 @@ mod tests {
     fn a_new_requested_sample_wakes_even_when_its_coordinates_are_unchanged() {
         let request = |notify| Request {
             content: 7,
+            centred: None,
+            generation: 0,
             wake: 1,
             message: 2,
             search: true,
@@ -1391,18 +1551,22 @@ mod tests {
         };
         *inner.read.lock().unwrap() = Some(Stored {
             content: 7,
+            centred: None,
+            generation: 0,
             parts,
             tray: tray.clone(),
             at,
             ticket: 4,
         });
-        let sample = cached(&inner, 7).expect("sample");
+        let sample = cached(&inner, 7, None, 0).expect("sample");
         assert_eq!(sample.parts, parts);
         assert_eq!(sample.tray, tray);
         assert_eq!(sample.at, at);
         assert_eq!(sample.ticket, 4);
-        assert!(cached(&inner, 8).is_none());
-        assert!(cached(&inner, 0).is_none());
+        assert!(cached(&inner, 8, None, 0).is_none());
+        assert!(cached(&inner, 0, None, 0).is_none());
+        assert!(cached(&inner, 7, Some([0, 0, 10, 10]), 0).is_none());
+        assert!(cached(&inner, 7, None, 1).is_none());
         // A new sample replaces the coordinates, timestamp and ticket.
         let later = at + Duration::from_millis(200);
         let moved = Parts {
@@ -1411,12 +1575,14 @@ mod tests {
         };
         *inner.read.lock().unwrap() = Some(Stored {
             content: 7,
+            centred: None,
+            generation: 0,
             parts: moved,
             tray: tray.clone(),
             at: later,
             ticket: 5,
         });
-        let sample = cached(&inner, 7).expect("replacement");
+        let sample = cached(&inner, 7, None, 0).expect("replacement");
         assert_eq!(sample.parts, moved);
         assert_eq!(sample.tray, tray);
         assert_eq!(sample.at, later);
@@ -1450,6 +1616,8 @@ mod tests {
             query_one,
             Request {
                 content: 7,
+                centred: None,
+                generation: 0,
                 wake: 0,
                 message: 0,
                 search: true,
@@ -1464,7 +1632,7 @@ mod tests {
         // Publishing the old query after the change carries only its own
         // ticket, never the latest request.
         publish(&inner, query_one, Some(reading([1, 0, 10, 10])), base);
-        let sample = cached(&inner, 7).expect("old query sample");
+        let sample = cached(&inner, 7, None, 0).expect("old query sample");
         assert_eq!(sample.ticket, first);
         assert_ne!(sample.ticket, second);
 
@@ -1480,7 +1648,10 @@ mod tests {
             Some(reading([1, 0, 20, 10])),
             base + Duration::from_millis(10),
         );
-        assert_eq!(cached(&inner, 7).expect("covering sample").ticket, second);
+        assert_eq!(
+            cached(&inner, 7, None, 0).expect("covering sample").ticket,
+            second
+        );
 
         // Requests made while idle coalesce into the latest captured ticket.
         let third = reader.refresh();
@@ -1497,7 +1668,7 @@ mod tests {
             Some(reading([1, 0, 30, 10])),
             base + Duration::from_millis(20),
         );
-        let sample = cached(&inner, 7).expect("coalesced sample");
+        let sample = cached(&inner, 7, None, 0).expect("coalesced sample");
         assert_eq!(sample.ticket, fourth);
         assert_eq!(sample.parts.buttons, Some([1, 0, 30, 10]));
 
@@ -1518,10 +1689,160 @@ mod tests {
             Some(reading([2, 0, 40, 10])),
             base + Duration::from_millis(30),
         );
-        assert!(cached(&inner, 7).is_none());
-        let sample = cached(&inner, 8).expect("new host sample");
+        assert!(cached(&inner, 7, None, 0).is_none());
+        let sample = cached(&inner, 8, None, 0).expect("new host sample");
         assert_eq!(sample.ticket, fifth);
         assert_eq!(sample.parts.buttons, Some([2, 0, 40, 10]));
+    }
+    #[test]
+    fn a_changed_centred_taskbar_invalidates_old_layout_and_coalesces_queries() {
+        let mut reader = super::Reader::default();
+        reader.started = true;
+        let inner = reader.inner.clone();
+        let bar_a = [0, 1392, 2560, 1440];
+        let bar_b = [0, 1000, 2560, 1048];
+        {
+            let mut ask = inner.ask.lock().unwrap();
+            ask.content = 7;
+            ask.centred = Some(bar_a);
+        }
+        let ticket = reader.refresh();
+        let mut ask = inner.ask.lock().unwrap();
+        let query_a = capture(&mut ask);
+        assert_eq!(query_a.centred, Some(bar_a));
+        assert_eq!(query_a.ticket, ticket);
+        drop(ask);
+        // The monitor moves to a differently centred bar while the old query
+        // runs: the new centre is kept with the ticket and asks for a wake,
+        // and no old layout is served for it.
+        let sample = reader.watch(
+            Some(HWND(7 as _)),
+            Some(bar_b),
+            HWND(std::ptr::null_mut()),
+            2,
+        );
+        assert!(sample.is_none());
+        let second_generation = {
+            let ask = inner.ask.lock().unwrap();
+            assert_eq!(ask.centred, Some(bar_b));
+            assert_eq!(ask.requested, ticket);
+            assert!(ask.notify);
+            assert!(ask.generation > query_a.generation);
+            ask.generation
+        };
+        let at = Instant::now();
+        let reading = Reading {
+            parts: Parts {
+                buttons: Some([1124, 1392, 1456, 1440]),
+                kept: Some([0, 1392, 208, 1440]),
+                start: Some([0, 1392, 48, 1440]),
+                ..Default::default()
+            },
+            tray: TrayRead {
+                tree: Some(TrayTree::Merged),
+                items: vec![TrayItem {
+                    rect: [2047, 1392, 2560, 1440],
+                    kind: TrayKind::Clock,
+                    marker: None,
+                }],
+            },
+        };
+        // The in-flight result publishes under its own centre, generation,
+        // ticket, tray details and kept span, never under the new centre.
+        publish(&inner, query_a, Some(reading), at);
+        let old = cached(&inner, 7, Some(bar_a), query_a.generation).expect("old centre sample");
+        assert_eq!(old.ticket, ticket);
+        assert_eq!(old.parts.kept, Some([0, 1392, 208, 1440]));
+        assert_eq!(old.tray.tree, Some(TrayTree::Merged));
+        assert_eq!(old.tray.items.len(), 1);
+        assert_eq!(old.at, at);
+        assert!(cached(&inner, 7, Some(bar_a), second_generation).is_none());
+        assert!(cached(&inner, 7, Some(bar_b), second_generation).is_none());
+        assert!(
+            reader
+                .watch(
+                    Some(HWND(7 as _)),
+                    Some(bar_b),
+                    HWND(std::ptr::null_mut()),
+                    2,
+                )
+                .is_none()
+        );
+        let mut ask = inner.ask.lock().unwrap();
+        let query_b = capture(&mut ask);
+        assert_eq!(query_b.centred, Some(bar_b));
+        assert_eq!(query_b.generation, second_generation);
+        assert_eq!(query_b.ticket, ticket);
+    }
+
+    #[test]
+    fn a_b_a_centre_switch_invalidates_cached_and_in_flight_samples() {
+        let mut reader = super::Reader::default();
+        reader.started = true;
+        let inner = reader.inner.clone();
+        let bar_a = [0, 1392, 2560, 1440];
+        let bar_b = [0, 1000, 2560, 1048];
+        let hwnd = HWND(7 as _);
+        let wake = HWND(std::ptr::null_mut());
+        assert!(reader.watch(Some(hwnd), Some(bar_a), wake, 2).is_none());
+        let ticket = reader.refresh();
+        let mut ask = inner.ask.lock().unwrap();
+        let first_generation = ask.generation;
+        let old_cached = capture(&mut ask);
+        let old_in_flight = capture(&mut ask);
+        assert_eq!(old_cached.centred, Some(bar_a));
+        assert_eq!(old_cached.generation, first_generation);
+        assert_eq!(old_cached.ticket, ticket);
+        assert_eq!(old_in_flight.generation, first_generation);
+        drop(ask);
+        let base = Instant::now();
+        let reading = |buttons| Reading {
+            parts: Parts {
+                buttons: Some(buttons),
+                ..Default::default()
+            },
+            tray: TrayRead::default(),
+        };
+        publish(&inner, old_cached, Some(reading([1, 0, 10, 10])), base);
+        assert_eq!(
+            cached(&inner, 7, Some(bar_a), first_generation)
+                .expect("first A sample")
+                .ticket,
+            ticket
+        );
+        // A→B→A: returning to the same content and centre is still a new
+        // generation, so neither the cached A sample nor an in-flight A
+        // query may stand for the current A layout.
+        assert!(reader.watch(Some(hwnd), Some(bar_b), wake, 2).is_none());
+        assert!(reader.watch(Some(hwnd), Some(bar_a), wake, 2).is_none());
+        let mut ask = inner.ask.lock().unwrap();
+        let second_generation = ask.generation;
+        assert!(second_generation > first_generation);
+        assert_eq!(ask.centred, Some(bar_a));
+        assert!(ask.notify);
+        let next = capture(&mut ask);
+        assert_eq!(next.centred, Some(bar_a));
+        assert_eq!(next.generation, second_generation);
+        assert_eq!(next.ticket, ticket);
+        drop(ask);
+        assert!(cached(&inner, 7, Some(bar_a), second_generation).is_none());
+        publish(
+            &inner,
+            old_in_flight,
+            Some(reading([2, 0, 10, 10])),
+            base + Duration::from_millis(10),
+        );
+        assert!(cached(&inner, 7, Some(bar_a), second_generation).is_none());
+        publish(
+            &inner,
+            next,
+            Some(reading([3, 0, 10, 10])),
+            base + Duration::from_millis(20),
+        );
+        let sample =
+            cached(&inner, 7, Some(bar_a), second_generation).expect("current A generation sample");
+        assert_eq!(sample.parts.buttons, Some([3, 0, 10, 10]));
+        assert_eq!(sample.ticket, ticket);
     }
 
     /// A child along a taskbar 2112 to 2160 down the screen.
@@ -1590,6 +1911,62 @@ mod tests {
         assert_eq!(split_group(bounds, None, []), (None, None));
     }
 
+    /// A button along a taskbar 1392 to 1440 down the screen.
+    fn button(from: i32, to: i32) -> [i32; 4] {
+        [from, 1392, to, 1440]
+    }
+
+    #[test]
+    fn a_start_button_kept_at_the_start_splits_from_the_centred_buttons() {
+        // Windhawk's "Start button always on the left" (#656): the start
+        // button at the taskbar's start, the widgets button pinned after
+        // it, the search button and six task buttons centred; children read
+        // out of order.
+        let start = button(0, 48);
+        let mut children = vec![button(1124, 1168), start, button(48, 208)];
+        children.extend((0..6).map(|i| button(1168 + 48 * i, 1216 + 48 * i)));
+        let split = split_kept(start, 0, children.clone());
+        assert_eq!(split, Some((button(0, 208), button(1124, 1456))));
+        // The search and task view buttons kept beside the start button
+        // too, a pixel apart.
+        children.extend([button(209, 253), button(253, 297)]);
+        assert_eq!(
+            split_kept(start, 0, children).map(|(kept, _)| kept),
+            Some(button(0, 297))
+        );
+    }
+
+    #[test]
+    fn buttons_in_a_row_keep_nothing_apart() {
+        // The tool lets crowded buttons push the start button along, or
+        // the buttons lie at the taskbar's start of their own: a few pixels
+        // between, or none.
+        let start = button(0, 48);
+        let row = (0..20).map(|i| button(48 + 50 * i, 96 + 50 * i));
+        assert_eq!(split_kept(start, 0, row.chain([start])), None);
+        // Nothing but the start button, or nothing that shows.
+        assert_eq!(split_kept(start, 0, [start, button(600, 600)]), None);
+        // Down a vertical taskbar, along the other axis.
+        let down = |from, to| [0, from, 48, to];
+        assert_eq!(
+            split_kept(down(0, 48), 1, [down(0, 48), down(400, 448)]),
+            Some((down(0, 48), down(400, 448)))
+        );
+    }
+
+    #[test]
+    fn only_a_start_button_at_the_taskbars_start_may_be_kept() {
+        let bar = [0, 1392, 2560, 1440];
+        assert_eq!(at_start(bar, button(0, 48)), Some(0));
+        assert_eq!(at_start(bar, button(12, 60)), Some(0));
+        // Centred with the others.
+        assert_eq!(at_start(bar, button(1076, 1124)), None);
+        // Down a vertical taskbar on a display to the right.
+        let bar = [2560, 0, 2608, 1440];
+        assert_eq!(at_start(bar, [2560, 4, 2608, 52]), Some(1));
+        assert_eq!(at_start(bar, [2560, 700, 2608, 748]), None);
+    }
+
     /// Reads this desktop's taskbars (`ARGUS_TASKBAR_PARTS=<readings>`):
     /// how long a search and a reading take and what they found, for a
     /// look at a taskbar the tests cannot stand in for. Only reads.
@@ -1598,8 +1975,9 @@ mod tests {
     fn read_this_desktops_taskbars() {
         use super::Automation;
         use std::time::Instant;
+        use windows::Win32::Foundation::RECT;
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-        use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect};
         use windows::core::{PCWSTR, w};
         let Some(count) = std::env::var("ARGUS_TASKBAR_PARTS")
             .ok()
@@ -1634,11 +2012,19 @@ mod tests {
             let at = Instant::now();
             let mut found = automation.search(content.0 as isize);
             let searched = ms(at);
+            // Read as a centred taskbar's: a start button kept at its start
+            // is read apart.
+            let mut rect = RECT::default();
+            let centred = unsafe { GetWindowRect(bar, &mut rect) }
+                .ok()
+                .map(|()| [rect.left, rect.top, rect.right, rect.bottom]);
             let mut took = Vec::new();
             let mut parts = None;
             for _ in 0..count.max(1) {
                 let at = Instant::now();
-                parts = found.as_mut().and_then(|found| automation.parts(found));
+                parts = found
+                    .as_mut()
+                    .and_then(|found| automation.parts(found, centred));
                 took.push(ms(at));
             }
             took.sort_by(f64::total_cmp);

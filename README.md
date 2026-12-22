@@ -9,4 +9,4 @@
 
 <a id="code-signing-policy"></a>
 
-fork 的下载由 `wiggins-kong` 发布，不提供上游官方签名。上游版本的签名、隐私说明与 SignPath 致谢请见[上游 README](https://github.com/Ray-lea/Argus/blob/main/README.md#code-signing-policy)。
+fork 的下载由 `wiggins-kong` 发布，不提供上游官方签名。隐私说明见[隐私政策](PRIVACY.md#简体中文)（[English](PRIVACY.md#english)），上游版本的签名请见[上游 README](https://github.com/Ray-lea/Argus/blob/main/README.md#code-signing-policy)。

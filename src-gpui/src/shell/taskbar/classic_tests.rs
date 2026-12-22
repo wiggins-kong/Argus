@@ -95,6 +95,10 @@ impl Fixture {
         let end = length - (clock * scale).round() as i32;
         let strip = window(strip, Some(host), along(0, end));
         let buttons = window(buttons, Some(strip), along(end - 196, 196));
+        // A classic taskbar shows the list that draws its buttons, as
+        // Windows 11's own taskbar does not (`laid_out_classic`). The hidden
+        // root keeps it off the screen.
+        let _ = unsafe { ShowWindow(buttons, SW_SHOWNA) };
         let groups = (0..6)
             .map(|i| Group {
                 cells: vec![Cell {
@@ -118,6 +122,7 @@ impl Fixture {
                 display: String::new(),
                 reserve_space: false,
                 reserve_epoch: 1,
+                settings_epoch: 1,
                 font: String::new(),
                 groups: Arc::new(groups),
                 format: Default::default(),
@@ -128,6 +133,7 @@ impl Fixture {
             control: AtomicIsize::new(0),
             reserve_host: AtomicIsize::new(0),
             reserve_gate_epoch: AtomicU64::new(0),
+            standby_epoch: Mutex::new(None),
             done: (Mutex::new(false), Condvar::new()),
             test_hover: Mutex::new(None),
             adjust: Mutex::new(Vec::new()),
@@ -470,6 +476,59 @@ fn classic_bar_follows_the_tray_and_restores_within_the_strip() {
 }
 
 #[test]
+fn classic_bar_without_a_tray_ends_by_the_clock_while_it_shows() {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNA, ShowWindow};
+    // Another display's classic taskbar: no notification area, only the
+    // clock's window after the buttons' strip, unless it is turned off.
+    for shown in [false, true] {
+        let mut bar = Fixture::new(false);
+        let scale = unsafe { GetDpiForWindow(bar.host) }.max(96) as f32 / 96.;
+        let length = {
+            let host = rect_of(bar.host).unwrap();
+            host[2] - host[0]
+        };
+        let reserve = (160. * scale).round() as i32;
+        let clock_at = length - (75. * scale).round() as i32;
+        register(w!("ClockButton"), Some(stand_in_procedure), None);
+        let clock = window(
+            w!("ClockButton"),
+            Some(bar.host),
+            [clock_at, 0, length - clock_at, 48],
+        );
+        if shown {
+            unsafe {
+                let _ = ShowWindow(clock, SW_SHOWNA);
+            }
+        }
+        let strip = unsafe { GetParent(bar.buttons) }.unwrap();
+        unsafe {
+            SetWindowPos(
+                strip,
+                None,
+                0,
+                0,
+                clock_at,
+                48,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+        }
+        let start = bar.span().0;
+        bar.lay((start, clock_at));
+        bar.refresh();
+        let monitor = bar.monitor();
+        if shown {
+            assert_eq!(monitor.1, clock_at - bar.gap());
+        } else {
+            assert!(monitor.1 <= length - reserve);
+        }
+        assert!(bar.span().1 < monitor.0);
+        bar.worker.detach();
+        assert_eq!(bar.span(), (start, clock_at));
+    }
+}
+
+#[test]
 fn classic_bar_keeps_the_offset_from_the_tray_and_stops_where_the_room_ends() {
     let mut bar = Fixture::with_readings(false);
     let length = bar.button_length();
@@ -800,6 +859,42 @@ impl Other {
 }
 
 #[test]
+fn classic_bar_turned_off_and_on_beside_another_program_comes_back_where_it_was() {
+    let mut bar = Fixture::new(false);
+    Arc::make_mut(&mut bar.worker.shared.state.lock().unwrap().groups).truncate(1);
+    let natural = bar.span();
+    let mut other = Other {
+        at_end: true,
+        own: (natural.1 - natural.0) / 6,
+        set: None,
+    };
+    assert!(other.own > 2 * bar.gap());
+    // The other program there first, as when Argus starts after it.
+    other.check(&bar);
+    let alone = bar.span();
+    assert_eq!(alone, (natural.0, natural.1 - other.own));
+    let settle = |bar: &mut Fixture, other: &mut Other| {
+        for _ in 0..3 {
+            bar.refresh();
+            other.check(bar);
+        }
+        bar.monitor()
+    };
+    let first = settle(&mut bar, &mut other);
+    assert!(first.1 <= alone.1);
+    // Each time it goes, the monitor gives back the other program's share
+    // too: taking it again, the other program leaves the buttons as it did
+    // alone, not its share shorter each time, nor the monitor further from
+    // the tray each time it comes back (#708).
+    for _ in 0..3 {
+        bar.worker.detach();
+        other.check(&bar);
+        assert_eq!(bar.span(), alone);
+        assert_eq!(settle(&mut bar, &mut other), first);
+    }
+}
+
+#[test]
 fn classic_bar_at_the_start_shares_the_buttons_with_another_program_narrowing_them() {
     for at_end in [true, false] {
         let mut bar = Fixture::new(false);
@@ -888,6 +983,68 @@ fn classic_bar_moved_by_hand_at_the_start_lies_where_it_was_moved_to() {
     assert_eq!(bar.span().0, before.0 + (10. * scale).round() as i32);
     bar.worker.detach();
     assert_eq!(bar.span(), natural);
+}
+
+#[test]
+fn resumed_adjustment_waits_for_a_fresh_sample_before_hiding() {
+    let mut bar = Fixture::new(false);
+    bar.worker.adjusting = Some(adjust::Adjusting::default());
+    bar.refresh();
+    let window = bar.worker.window.expect("monitor window");
+    let host = bar.host;
+    // Shrink the taskbar so the ordinary layout has no room and would hide.
+    unsafe {
+        SetWindowPos(host, None, 0, 0, 100, 48, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+    }
+    bar.worker.parts_floor = 1;
+    bar.worker.parts_ticket = 0;
+    bar.worker.parts_age = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    bar.worker.standby_adjust_until = Some(deadline);
+    bar.refresh();
+    assert_eq!(bar.worker.window, Some(window));
+    assert!(bar.worker.adjusting.is_some());
+    // A normal same-host shell notification keeps the bounded wait.
+    bar.worker.shell_changed();
+    assert_eq!(bar.worker.window, Some(window));
+    assert!(bar.worker.adjusting.is_some());
+    assert_eq!(bar.worker.standby_adjust_until, Some(deadline));
+    // Readings widening the layout bump reserve_epoch, not user settings:
+    // the bounded wait and its original deadline stay intact.
+    bar.worker.shared.state.lock().unwrap().reserve_epoch += 1;
+    bar.worker.sync_reserve_epoch(Instant::now());
+    assert_eq!(bar.worker.standby_adjust_until, Some(deadline));
+    bar.refresh();
+    assert_eq!(bar.worker.window, Some(window));
+    assert!(bar.worker.adjusting.is_some());
+    // A sample covering the resume ticket ends the wait.
+    bar.worker.parts_ticket = 1;
+    bar.worker.parts_age = Some(Duration::ZERO);
+    assert!(
+        !bar.worker
+            .defer_hide_for_resume_adjust(host, Instant::now())
+    );
+    assert!(bar.worker.standby_adjust_until.is_none());
+    // Still no room after the bounded wait expires: hiding ends the move.
+    bar.worker.parts_floor = 1;
+    bar.worker.parts_ticket = 0;
+    bar.worker.parts_age = None;
+    bar.worker.standby_adjust_until = Some(Instant::now() + Duration::from_secs(2));
+    bar.refresh();
+    assert_eq!(bar.worker.window, Some(window));
+    bar.worker.standby_adjust_until = Some(Instant::now() - Duration::from_secs(1));
+    bar.refresh();
+    assert_eq!(bar.worker.window, None);
+    assert!(bar.worker.adjusting.is_none());
+    // A real user settings change still cancels a bounded wait.
+    bar.worker.standby_adjust_until = Some(Instant::now() + Duration::from_secs(2));
+    {
+        let mut state = bar.worker.shared.state.lock().unwrap();
+        state.reserve_epoch += 1;
+        state.settings_epoch += 1;
+    }
+    bar.worker.sync_reserve_epoch(Instant::now());
+    assert!(bar.worker.standby_adjust_until.is_none());
 }
 
 /// How many times the monitor asked the main window (here: its taskbar) to

@@ -1385,11 +1385,12 @@ impl Reserve {
             .collect();
         log::info!(target: "argus_taskbar",
             "taskbar reserve: reject attempt={} reason={reason} keep={keep} ticket={} awaited={:?} \
-             age_ms={:?} start={:?} buttons={:?} widgets={:?} tray={:?} tree={:?} monitor={:?} \
+             age_ms={:?} start={:?} kept={:?} buttons={:?} widgets={:?} tray={:?} tree={:?} monitor={:?} \
              live_at_reject={live:?} tray_items={protected:?}",
             self.attempts, obs.ticket, self.awaiting.map(|awaiting| awaiting.ticket),
             obs.fresh_age.map(|age| age.as_millis()), obs.parts.start.map(relative),
-            obs.parts.buttons.map(relative), obs.parts.widgets.map(relative), obs.parts.tray.map(relative),
+            obs.parts.kept.map(relative), obs.parts.buttons.map(relative),
+            obs.parts.widgets.map(relative), obs.parts.tray.map(relative),
             obs.tray.tree, obs.monitor.map(relative));
         if keep > 0
             && self.slots.len() > keep
@@ -1784,7 +1785,7 @@ fn usable_slot_block(
     }
     let span = own_slot_span(&ordered).ok_or("own-rect-missing")?;
     let mut clear = span;
-    for control in [parts.start, parts.buttons, parts.widgets]
+    for control in [parts.start, parts.kept, parts.buttons, parts.widgets]
         .into_iter()
         .flatten()
         .chain(controls.iter().copied())
@@ -1852,6 +1853,11 @@ fn check_geometry(
     {
         return Err("invalid-widgets");
     }
+    if let Some(kept) = parts.kept
+        && (!inside(kept, obs.bar) || !inside(kept, obs.display))
+    {
+        return Err("invalid-kept");
+    }
     if !inside(buttons, obs.display) || !inside(tray, obs.display) {
         return Err("outside-display");
     }
@@ -1861,7 +1867,7 @@ fn check_geometry(
     {
         return Err("invalid-tray-control");
     }
-    let system = [Some(start), parts.widgets, Some(buttons)];
+    let system = [Some(start), parts.kept, parts.widgets, Some(buttons)];
     let mut ordered: Vec<[i32; 4]> = slots.to_vec();
     ordered.sort_by_key(|rect| rect[0]);
     for (index, &slot) in ordered.iter().enumerate() {
@@ -1969,6 +1975,7 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             buttons: Some([100, 0, 500, 48]),
+            kept: None,
             start: Some([60, 0, 100, 48]),
             widgets: None,
             tray: Some([1100, 0, 1200, 48]),
@@ -2818,6 +2825,7 @@ mod tests {
         let plain = Geometry {
             bar,
             tray: Some([308, 0, 1400, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -2828,8 +2836,10 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(Parts {
                 buttons: Some([20, 0, 200, 48]),
+                kept: None,
                 start: Some([0, 0, 20, 48]),
                 widgets: None,
                 tray: Some([307, 0, 337, 48]),
@@ -3076,6 +3086,7 @@ mod tests {
             let tray = [edge[0], 0, edge[1], 60];
             let parts = Parts {
                 buttons: Some([buttons[0], 0, buttons[1], 60]),
+                kept: None,
                 start: Some([buttons[0], 0, buttons[0] + 56, 60]),
                 tray: Some(tray),
                 widgets: None,
@@ -3085,6 +3096,7 @@ mod tests {
                 scale,
                 parts: Some(parts),
                 tray: Some(tray),
+                clock: None,
                 start: parts.start,
                 windows11: true,
                 centred: true,
@@ -3093,6 +3105,7 @@ mod tests {
                 next_band: None,
                 leading: None,
                 content: None,
+                content_missing: false,
                 classic_buttons: None,
                 own_slots: Vec::new(),
             };
@@ -3286,6 +3299,7 @@ mod tests {
             let tray = [edge, 0, edge + 40, 60];
             let parts = Parts {
                 buttons: Some([158, 0, buttons_end, 60]),
+                kept: None,
                 start: Some([158, 0, 214, 60]),
                 tray: Some(tray),
                 widgets: None,
@@ -3295,6 +3309,7 @@ mod tests {
                 scale,
                 parts: Some(parts),
                 tray: Some(tray),
+                clock: None,
                 start: parts.start,
                 windows11: true,
                 centred: true,
@@ -3303,6 +3318,7 @@ mod tests {
                 next_band: None,
                 leading: None,
                 content: None,
+                content_missing: false,
                 classic_buttons: None,
                 own_slots: Vec::new(),
             };
@@ -3464,6 +3480,7 @@ mod tests {
         let plain = Geometry {
             bar,
             tray: Some([308, 0, 1400, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -3474,8 +3491,10 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(Parts {
                 buttons: Some([20, 0, 200, 48]),
+                kept: None,
                 start: Some([0, 0, 20, 48]),
                 widgets: None,
                 tray: Some([307, 0, 337, 48]),
@@ -4043,6 +4062,7 @@ mod tests {
         let plain = Geometry {
             bar: [0, 0, 1400, 48],
             tray: None,
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -4053,6 +4073,7 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: None,
             own_slots: Vec::new(),
         };
@@ -4185,6 +4206,7 @@ mod tests {
         let plain = Geometry {
             bar,
             tray: Some([308, 0, 1400, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -4195,8 +4217,10 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(Parts {
                 buttons: Some([20, 0, 200, 48]),
+                kept: None,
                 start: Some([0, 0, 20, 48]),
                 widgets: None,
                 tray: Some([307, 0, 337, 48]),
@@ -4399,6 +4423,7 @@ mod tests {
         let open = Geometry {
             bar,
             tray: Some([764, 0, 1300, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -4409,8 +4434,10 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(Parts {
                 buttons: Some([100, 0, 696, 48]),
+                kept: None,
                 start: Some([100, 0, 145, 48]),
                 widgets: None,
                 tray: Some([763, 0, 803, 48]),
@@ -4492,6 +4519,7 @@ mod tests {
         let open = Geometry {
             bar,
             tray: Some([764, 0, 1300, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -4502,8 +4530,10 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(Parts {
                 buttons: Some([100, 0, 696, 48]),
+                kept: None,
                 start: Some([100, 0, 145, 48]),
                 widgets: None,
                 tray: Some([763, 0, 803, 48]),
@@ -4704,6 +4734,7 @@ mod tests {
         };
         let parts = |tray| Parts {
             buttons: Some([868, 1380, 1692, 1440]),
+            kept: None,
             start: Some([868, 1380, 924, 1440]),
             widgets: None,
             tray: Some(tray),
@@ -5266,6 +5297,7 @@ mod tests {
             .collect();
         let parts = Parts {
             buttons: Some([12, 0, 500, 48]),
+            kept: None,
             start: Some([12, 0, 57, 48]),
             widgets: None,
             tray: Some([1150, 0, 1200, 48]),
@@ -5273,6 +5305,7 @@ mod tests {
         let plain = Geometry {
             bar: [0, 0, 1200, 48],
             tray: Some([850, 0, 1200, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -5283,6 +5316,7 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(parts),
             own_slots: Vec::new(),
         };
@@ -5388,6 +5422,7 @@ mod tests {
             .collect();
         let parts = Parts {
             buttons: Some([12, 0, 850, 48]),
+            kept: None,
             start: Some([12, 0, 57, 48]),
             widgets: None,
             tray: Some([1150, 0, 1200, 48]),
@@ -5395,6 +5430,7 @@ mod tests {
         let plain = Geometry {
             bar: [0, 0, 1200, 48],
             tray: Some([850, 0, 1200, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -5405,6 +5441,7 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(parts),
             own_slots: Vec::new(),
         };
@@ -5614,6 +5651,7 @@ mod tests {
         Geometry {
             bar: [0, 0, 2400, 48],
             tray: Some([1050, 0, 2400, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -5624,8 +5662,10 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(Parts {
                 buttons: Some([100, 0, 500, 48]),
+                kept: None,
                 start: Some([60, 0, 100, 48]),
                 widgets: None,
                 tray: Some([1900, 0, 2380, 48]),
@@ -6584,6 +6624,7 @@ mod tests {
             .collect();
         let parts = Parts {
             buttons: Some([12, 0, 500, 48]),
+            kept: None,
             start: Some([12, 0, 57, 48]),
             widgets: None,
             tray: Some([1150, 0, 1200, 48]),
@@ -6591,6 +6632,7 @@ mod tests {
         let plain = Geometry {
             bar: [0, 0, 1200, 48],
             tray: Some([850, 0, 1200, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -6601,6 +6643,7 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(parts),
             own_slots: Vec::new(),
         };
@@ -6687,6 +6730,7 @@ mod tests {
         let b_rect = [882, 10, 914, 38];
         let base = Parts {
             buttons: Some([12, 0, 120, 48]),
+            kept: None,
             start: Some([12, 0, 57, 48]),
             widgets: None,
             tray: Some([850, 0, 1110, 48]),
@@ -6827,6 +6871,7 @@ mod tests {
     fn real_separate_leaf_matches_beyond_input_site_but_system_icons_stay_protected() {
         let base = Parts {
             buttons: Some([100, 1380, 1766, 1440]),
+            kept: None,
             start: Some([100, 1380, 145, 1440]),
             widgets: None,
             tray: Some([1766, 1380, 1806, 1440]),
@@ -6871,6 +6916,7 @@ mod tests {
     fn failed_separate_details_keep_ordinary_boundary_and_do_not_reserve() {
         let base = Parts {
             buttons: Some([100, 1380, 1766, 1440]),
+            kept: None,
             start: Some([100, 1380, 145, 1440]),
             widgets: None,
             tray: Some([1766, 1380, 1806, 1440]),
@@ -6962,6 +7008,7 @@ mod tests {
         let b_rect = [882, 10, 914, 38];
         let parts = Parts {
             buttons: Some([12, 0, 120, 48]),
+            kept: None,
             start: Some([12, 0, 57, 48]),
             widgets: None,
             tray: Some([850, 0, 1110, 48]),
@@ -6969,6 +7016,7 @@ mod tests {
         let plain_geometry = Geometry {
             bar: [0, 0, 1200, 48],
             tray: Some([850, 0, 1200, 48]),
+            clock: None,
             feeds: None,
             next_band: None,
             classic_buttons: None,
@@ -6979,6 +7027,7 @@ mod tests {
             leading: None,
             scale: 1.,
             content: None,
+            content_missing: false,
             parts: Some(parts),
             own_slots: Vec::new(),
         };
@@ -7577,6 +7626,7 @@ mod tests {
         let clock = [1250, 0, 1290, 48];
         let parts = Parts {
             buttons: Some([12, 0, 500, 48]),
+            kept: None,
             start: Some([12, 0, 57, 48]),
             widgets: None,
             tray: Some([1100, 0, 1290, 48]),
@@ -7617,6 +7667,52 @@ mod tests {
             &controls,
             &[[1160, 0, 1200, 48]]
         ));
+    }
+
+    #[test]
+    fn kept_buttons_are_protected_without_widening_the_reserve_room() {
+        let mut obs = observation(true, true, 2);
+        obs.bar = [0, 0, 1300, 48];
+        obs.host.bar = obs.bar;
+        obs.monitor = None;
+        let parts = Parts {
+            buttons: Some([500, 0, 900, 48]),
+            kept: Some([0, 0, 140, 48]),
+            start: Some([0, 0, 48, 48]),
+            widgets: None,
+            tray: Some([1150, 0, 1250, 48]),
+        };
+        obs.parts = parts;
+        let gap = [140, 0, 180, 48];
+        // A slot in the gap between kept and centred buttons is still room.
+        assert_eq!(usable_slot_block(&obs, &parts, &[], &[gap]), Ok(vec![gap]));
+        assert_eq!(check_geometry(&obs, &parts, &[], &[gap], Some(gap)), Ok(()));
+        // A slot chain over kept is clipped to the free edge instead of
+        // covering the fixed buttons or widening around them.
+        assert_eq!(
+            usable_slot_block(&obs, &parts, &[], &[[100, 0, 180, 48]]),
+            Ok(vec![gap])
+        );
+        assert_eq!(
+            usable_slot_block(&obs, &parts, &[], &[[20, 0, 60, 48]]),
+            Err("no-clear-own-slots")
+        );
+        assert_eq!(
+            check_geometry(&obs, &parts, &[], &[[130, 0, 170, 48]], None),
+            Err("own-slot-overlaps-taskbar")
+        );
+        assert_eq!(
+            check_geometry(&obs, &parts, &[], &[gap], Some([120, 0, 180, 48])),
+            Err("monitor-overlaps-control")
+        );
+        let outside = Parts {
+            kept: Some([1260, 0, 1320, 48]),
+            ..parts
+        };
+        assert_eq!(
+            check_geometry(&obs, &outside, &[], &[], None),
+            Err("invalid-kept")
+        );
     }
 
     #[test]

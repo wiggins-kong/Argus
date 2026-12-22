@@ -122,6 +122,10 @@ pub enum HostEvent {
     Restored(RestoredInfo),
     HotkeyChanged,
     ShowUpdate,
+    /// The main window was closed while that exits Argus and takes these
+    /// monitors with it (`Settings::closing_takes`): the interface asks
+    /// first.
+    CloseQuits(crate::settings::ShownMonitors),
     TrayPanel(crate::tray_anchor::Anchor),
     TrayCard {
         open: bool,
@@ -176,6 +180,7 @@ impl HostEvent {
             Self::Restored(_) => "argus-restored",
             Self::HotkeyChanged => "argus-hotkey-changed",
             Self::ShowUpdate => "argus-show-update",
+            Self::CloseQuits(_) => "argus-close-quits",
             Self::TrayPanel(_) => "argus-tray-panel",
             Self::TrayCard { .. } => "argus-tray-card",
             Self::TrayDismiss => "argus-tray-dismiss",
@@ -202,6 +207,7 @@ impl HostEvent {
             (Self::UpdateStatus(_), Self::UpdateStatus(_))
                 | (Self::ThemeChanged { .. }, Self::ThemeChanged { .. })
                 | (Self::LanguageChanged, Self::LanguageChanged)
+                | (Self::CloseQuits(_), Self::CloseQuits(_))
                 | (Self::TaskbarCut, Self::TaskbarCut)
                 | (Self::TaskbarReach, Self::TaskbarReach)
                 | (Self::TaskbarAdjust, Self::TaskbarAdjust)
@@ -277,6 +283,8 @@ impl HostServices {
             elevated: false,
             task_manager_start: false,
             meta: argus_core::meta::MetaStore::inactive(),
+            signatures: argus_core::SignatureStore::inactive(),
+            signature_checks: false,
             services: argus_core::services::ServiceCatalog::default(),
             rules: Arc::new(argus_service::RuleRunner::inactive()),
         };

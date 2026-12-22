@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use argus_app::commands::{AppInfo, HistoryUsageView};
+use argus_core::Signature;
 use argus_core::details::ProcessDetails;
 use argus_core::filelock::LockReport;
 use argus_core::hardware::disk_details::DiskDetails;
@@ -114,6 +115,11 @@ pub(in crate::frontend) struct Held {
     pub(in crate::frontend) updates: Heard<UpdateStatus>,
     pub(in crate::frontend) taskmgr: Heard<argus_service::taskmgr::Status>,
     pub(in crate::frontend) administrator: Heard<argus_service::admin::Status>,
+    /// The administrator mode's status as first told, at start: whether an
+    /// administrator start fell back to standard permissions
+    /// (`announce_administrator`). Later answers leave it: one that a change
+    /// made since brings, before the window first shows, is not the start's.
+    pub(in crate::frontend) administrator_at_start: Option<argus_service::admin::Status>,
     pub(in crate::frontend) ai_access: Heard<argus_app::automation::AccessStatus>,
     /// The process watch; nothing while no process is watched.
     pub(in crate::frontend) process_watch: Heard<WatchView>,
@@ -132,6 +138,8 @@ pub(in crate::frontend) struct Held {
     /// Each process's details, by the key of its row: those asked for
     /// lately, as the details pane drops the rest (`details_track`).
     pub(in crate::frontend) details: HashMap<String, ProcessDetails>,
+    /// The signatures asked for beside them, kept as long.
+    pub(in crate::frontend) signatures: HashMap<String, Signature>,
     pub(in crate::frontend) inspector: Option<std::sync::Arc<argus_core::inspector::Report>>,
     /// Each disk's details, by its index.
     pub(in crate::frontend) disk_details: HashMap<u64, DiskDetails>,
@@ -147,6 +155,7 @@ impl Held {
             updates: Heard::NotYet,
             taskmgr: Heard::NotYet,
             administrator: Heard::NotYet,
+            administrator_at_start: None,
             ai_access: Heard::NotYet,
             process_watch: Heard::NotYet,
             lockers: Heard::NotYet,
@@ -158,6 +167,7 @@ impl Held {
             history_events: Heard::NotYet,
             history_given: GivenHistory::default(),
             details: HashMap::new(),
+            signatures: HashMap::new(),
             disk_details: HashMap::new(),
         }
     }
@@ -200,6 +210,8 @@ impl Held {
                 self.taskmgr = Heard::Told(told.clone());
             }
             (Answer::Administrator, AppReply::AdministratorStatus(told)) => {
+                self.administrator_at_start
+                    .get_or_insert_with(|| told.clone());
                 self.administrator = Heard::Told(told.clone());
             }
             (Answer::AiAccess, AppReply::AiAccessStatus(told)) => {
@@ -232,6 +244,9 @@ impl Held {
             (Answer::Details(key), AppReply::ProcessDetails(told)) => {
                 self.details.insert(key.clone(), told.clone());
             }
+            (Answer::Signature(key), AppReply::Signature(told)) => {
+                self.signatures.insert(key.clone(), told.clone());
+            }
             (Answer::Inspector, AppReply::Inspection(told)) => {
                 self.inspector = Some(std::sync::Arc::new(told.clone()));
             }
@@ -262,6 +277,9 @@ impl Held {
             Answer::HistoryEvents => self.history_events = Heard::NotYet,
             Answer::Details(key) => {
                 self.details.remove(key);
+            }
+            Answer::Signature(key) => {
+                self.signatures.remove(key);
             }
             Answer::Inspector => {
                 self.inspector = None;
@@ -299,6 +317,7 @@ impl Held {
             Answer::HistoryTable => given.table.is_some(),
             Answer::HistoryRange => given.range.came(),
             Answer::Details(key) => self.details.contains_key(key),
+            Answer::Signature(key) => self.signatures.contains_key(key),
             Answer::Inspector => self.inspector.is_some(),
             Answer::DiskDetails(index) => self.disk_details.contains_key(index),
             _ => false,
@@ -389,6 +408,35 @@ mod tests {
         assert!(held.has(&Answer::HistoryDays) && held.has(&Answer::HistoryEvents));
         held.forget(&Answer::HistoryEvents);
         assert!(!held.has(&Answer::HistoryEvents));
+    }
+
+    #[test]
+    fn the_administrator_status_at_start_is_the_first_told() {
+        use argus_service::admin::{AdminError, Status};
+        let status = |error| {
+            AppReply::AdministratorStatus(Status {
+                error,
+                ..Default::default()
+            })
+        };
+        let mut held = Held::fresh();
+        assert!(held.administrator_at_start.is_none());
+        assert!(held.keep(&Answer::Administrator, &status(None)));
+        // A change made since, even before the start's is announced, and
+        // one asked for again, are not the start's.
+        assert!(held.keep(&Answer::Administrator, &status(Some(AdminError::Busy))));
+        held.forget(&Answer::Administrator);
+        assert!(held.keep(&Answer::Administrator, &status(Some(AdminError::Fallback))));
+        assert_eq!(
+            held.administrator.get().and_then(|s| s.error.clone()),
+            Some(AdminError::Fallback)
+        );
+        assert_eq!(
+            held.administrator_at_start
+                .as_ref()
+                .map(|s| s.error.clone()),
+            Some(None)
+        );
     }
 
     #[test]
